@@ -1,0 +1,45 @@
+name: Build and commit Windows .exe
+
+# Manual trigger only: builds dist\LinuxOSInstaller.exe on Windows and
+# commits it back to the branch so the .exe lives in the repository.
+# Run it from the Actions tab ("Build and commit Windows .exe" -> Run workflow)
+# or with: gh workflow run build-exe.yml --ref <branch>
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Download code
+        uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements-build.txt
+
+      - name: Build .exe
+        run: python build.py --onefile
+
+      - name: Commit .exe to the branch
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898267+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/LinuxOSInstaller.exe
+          if git diff --cached --quiet; then
+            echo "Built .exe is identical to the committed one; nothing to commit."
+            exit 0
+          fi
+          git commit -m "chore: built LinuxOSInstaller.exe (Windows)"
+          git push
+          echo "Committed dist/LinuxOSInstaller.exe to the branch."

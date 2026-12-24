@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux OS Installer — UI Preview</title>
+<style>
+  :root{
+    --bg:#22242a; --panel:#272a31; --sidebar:#191924; --card:#23232f;
+    --text:#e8e8f0; --muted:#9a9ab0; --faint:#6a6a80;
+    --green:#7fd47f; --red:#e5534b; --amber:#e8b93e; --blue:#2f6fed; --blue-d:#2456c4;
+    --line:#3a3d47;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#101116;color:var(--text);font-family:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;padding:28px 16px 40px}
+  .caption{color:var(--muted);font-size:13px;margin:0 0 14px}
+  .caption b{color:var(--text)}
+  .window{width:940px;max-width:100%;height:640px;display:flex;background:var(--bg);border:1px solid #000;border-radius:10px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.55)}
+  /* ---------- sidebar ---------- */
+  .sidebar{width:228px;flex:0 0 228px;background:var(--sidebar);padding:22px 0 14px;display:flex;flex-direction:column}
+  .brand{padding:0 18px}
+  .brand h1{font-size:19px;margin:0 0 2px;font-weight:700}
+  .brand p{margin:0;color:var(--muted);font-size:12px;line-height:1.35}
+  .steps{margin-top:22px;padding:0 12px}
+  .step{display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:7px;color:var(--faint);font-size:13.5px}
+  .step .n{display:inline-flex;align-items:center;justify-content:center;width:21px;height:21px;border-radius:50%;background:#23232f;color:var(--faint);font-size:11px;flex:0 0 21px}
+  .step.done{color:var(--green)} .step.done .n{background:#1d2b1d;color:var(--green)}
+  .step.now{color:#fff;background:#23232f} .step.now .n{background:var(--blue);color:#fff}
+  .safety{margin:auto 14px 2px;background:#23232f;border:1px solid #2e2e3d;border-radius:9px;padding:10px 12px;color:var(--amber);font-size:11.5px;font-weight:600;line-height:1.45}
+  /* ---------- main ---------- */
+  .main{flex:1;display:flex;flex-direction:column;padding:24px 30px 18px;min-width:0}
+  .main h2{margin:0;font-size:22px}
+  .main .sub{color:var(--muted);font-size:13px;margin:4px 0 14px}
+  .content{flex:1;overflow:hidden}
+  .screen{display:none;height:100%}
+  .screen.active{display:block}
+  .lead{color:#d6d6e2;font-size:14px;line-height:1.55;max-width:620px}
+  .feat{display:flex;gap:14px;margin:9px 0;font-size:13.5px}
+  .feat b{width:150px;flex:0 0 150px}
+  .feat span{color:var(--muted)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:18px}
+  .card h3{margin:0 0 8px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+  .card li{margin:4px 0;font-size:13.5px;color:#d6d6e2}
+  .card ul{margin:0;padding-left:18px}
+  .rowline{display:flex;gap:10px;align-items:center;margin:10px 0}
+  input[type=text],input[type=password]{background:#17181f;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:9px 11px;font-size:13.5px;width:100%}
+  input:focus{outline:2px solid var(--blue);outline-offset:0}
+  .btn{background:#33363f;color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px 16px;font-size:13.5px;cursor:pointer}
+  .btn:hover{background:#3d414c}
+  .btn.primary{background:var(--blue);border-color:var(--blue-d);font-weight:600}
+  .btn.primary:hover{background:var(--blue-d)}
+  .btn:disabled{opacity:.45;cursor:default}
+  .btn.danger-outline{color:#ff8a80;border-color:#6e2b27}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{color:var(--muted);text-align:left;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line)}
+  td{padding:9px 10px;border-bottom:1px solid #2d3038;color:#d6d6e2}
+  tr.sel td{background:#2b3a55;color:#fff}
+  tr.locked td{color:#777788}
+  .tag{font-weight:700;font-size:11px;padding:2px 8px;border-radius:20px;background:#3a2c14;color:var(--amber)}
+  .warn{color:var(--red);font-size:13.5px;line-height:1.5}
+  .ok{color:var(--green);font-size:13px}
+  .hint{color:var(--faint);font-size:12px}
+  .radio{display:flex;align-items:baseline;gap:9px;margin:8px 0;font-size:14px}
+  .radio .desc{color:var(--muted);font-size:12px}
+  .field{display:flex;align-items:center;gap:12px;margin:9px 0}
+  .field label{width:96px;flex:0 0 96px;font-weight:600;font-size:13.5px}
+  .field input{max-width:300px}
+  .field .err{color:var(--red);font-size:12px}
+  .kv{display:flex;margin:5px 0;font-size:13.5px}
+  .kv b{width:170px;flex:0 0 170px;color:#d6d6e2}
+  .kv span{color:var(--muted)}
+  .progress{height:12px;background:#17181f;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin:8px 0 4px}
+  .progress>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2f6fed,#5b8cff);transition:width .25s}
+  .log{background:#14141d;border:1px solid var(--line);border-radius:9px;padding:12px;font-family:Consolas,"DejaVu Sans Mono",monospace;font-size:12px;color:#9fd48a;height:190px;overflow:hidden;line-height:1.55;white-space:pre-wrap}
+  .nav{display:flex;justify-content:space-between;margin-top:14px}
+  .big-check{font-size:34px;color:var(--green)}
+  .done-title{font-size:24px;font-weight:700;margin:10px 0 6px}
+  .foot{color:var(--faint);font-size:12px;margin-top:12px;text-align:center}
+</style>
+</head>
+<body>
+<p class="caption">Interactive prototype of the redesigned wizard — click <b>Next</b> / steps to walk through all 7 screens. Mirrors <code>src/gui/wizard.py</code> layout &amp; copy.</p>
+<div class="window" role="img" aria-label="Linux OS Installer wizard preview">
+  <aside class="sidebar">
+    <div class="brand"><h1>Linux OS Installer</h1><p>Install Linux directly<br>onto a drive</p></div>
+    <nav class="steps" id="steps"></nav>
+    <div class="safety">⚠&nbsp; Your system disk is locked and can never be selected as a target.</div>
+  </aside>
+  <section class="main">
+    <h2 id="heading">Welcome</h2>
+    <div class="sub" id="subheading"></div>
+    <div class="content">
+
+      <!-- 1 Welcome -->
+      <div class="screen" data-title="Welcome" data-sub="Install Linux directly onto a USB drive, HDD or SD card.">
+        <p class="lead">This wizard extracts a Linux ISO, assembles a real ext4 system, writes it to your target drive and installs GRUB so the drive boots on its own — like a normal OS installation.</p>
+        <div class="feat"><b>Partitioning:</b><span>EFI system partition + raw Linux root (no NTFS tricks)</span></div>
+        <div class="feat"><b>OS extraction:</b><span>Squashfs rootfs from the ISO — Ubuntu/Debian-live/Arch style</span></div>
+        <div class="feat"><b>GRUB bootloader:</b><span>Written after extraction; failures are reported, not hidden</span></div>
+        <div class="feat"><b>System config:</b><span>fstab with real UUIDs, hostname, timezone, first-boot user</span></div>
+        <div class="feat"><b>Safety first:</b><span>Your system disk is locked out of the target list</span></div>
+        <div class="card"><h3>You will need</h3><ul>
+          <li>A Linux ISO (squashfs-based live image, x86_64)</li>
+          <li>A target drive, 8 GB or larger (everything on it will be erased)</li>
+          <li>7-Zip installed (https://7-zip.org)</li>
+          <li>On Windows: WSL2 with e2fsprogs, or run from Linux</li>
+          <li>Administrator privileges</li>
+        </ul></div>
+      </div>
+
+      <!-- 2 ISO -->
+      <div class="screen" data-title="Select ISO" data-sub="Choose the Linux ISO you downloaded.">
+        <div class="rowline"><input type="text" value="C:\Users\alice\Downloads\ubuntu-24.04-desktop-amd64.iso"><button class="btn">Browse…</button></div>
+        <div class="card"><h3>ISO information</h3>
+          <div class="kv"><b>Distribution:</b><span>Ubuntu</span></div>
+          <div class="kv"><b>Version:</b><span>24.04</span></div>
+          <div class="kv"><b>Architecture:</b><span>x86_64</span></div>
+          <div class="kv"><b>Size:</b><span>5.70 GB</span></div>
+          <div class="kv"><b>Boot type:</b><span>casper</span></div>
+          <div class="kv"><b>UEFI:</b><span>Yes</span></div>
+          <div class="kv"><b>BIOS:</b><span>Yes</span></div>
+        </div>
+        <p class="ok">✓ Valid ISO selected.</p>
+        <p class="hint">“Not detected” only means 7-Zip could not confirm it — the installer re-checks contents during installation.</p>
+      </div>
+
+      <!-- 3 Disk -->
+      <div class="screen" data-title="Select target drive" data-sub="The system disk is shown locked and cannot be selected.">
+        <p class="warn">ALL DATA on the selected drive will be permanently erased.<br>The system disk is shown locked and cannot be selected.</p>
+        <table>
+          <tr><th>Type</th><th>Drive</th><th>Label</th><th>Size</th><th>Model</th><th>State</th></tr>
+          <tr class="locked"><td>Internal</td><td>C:</td><td>Windows</td><td>238.5 GB</td><td>Samsung NVMe 970</td><td><span class="tag">⚠ SYSTEM</span></td></tr>
+          <tr class="sel"><td>USB Flash</td><td>E:</td><td>STICK</td><td>29.8 GB</td><td>SanDisk Ultra</td><td>Disk 1</td></tr>
+          <tr><td>USB HDD</td><td>F:</td><td>BACKUP</td><td>931.5 GB</td><td>WD Elements</td><td>Disk 2</td></tr>
+          <tr><td>SD Card</td><td>G:</td><td>—</td><td>7.4 GB</td><td>SDXC Card</td><td>Disk 3</td></tr>
+        </table>
+        <div class="rowline"><button class="btn">Refresh</button><span class="ok">Selected: [USB] E: (STICK) [29.8 GB] - SanDisk Ultra</span></div>
+      </div>
+
+      <!-- 4 Settings -->
+      <div class="screen" data-title="Settings" data-sub="Boot mode, hostname, user and password.">
+        <div style="font-weight:700;margin:8px 0 4px">Boot mode:</div>
+        <label class="radio"><input type="radio" name="bm" checked> Hybrid (UEFI + BIOS) <span class="desc">— Works on almost any machine. Recommended.</span></label>
+        <label class="radio"><input type="radio" name="bm"> UEFI only <span class="desc">— Modern machines (2012+).</span></label>
+        <label class="radio"><input type="radio" name="bm"> BIOS only <span class="desc">— Legacy machines. Requires bundled BIOS GRUB assets.</span></label>
+        <div class="card"><h3>System settings</h3>
+          <div class="field"><label>Hostname:</label><input type="text" value="linux"><span class="err"></span></div>
+          <div class="field"><label>Username:</label><input type="text" value="alice"><span class="err"></span></div>
+          <div class="field"><label>Password:</label><input type="password" value="password123"><span class="err"></span></div>
+          <div class="field"><label>Confirm:</label><input type="password" value="password123"><span class="err"></span></div>
+          <div class="field"><label>Timezone:</label><input type="text" value="Europe/London"><span class="err"></span></div>
+          <label class="hint"><input type="checkbox"> Show passwords</label>
+        </div>
+      </div>
+
+      <!-- 5 Confirm -->
+      <div class="screen" data-title="Review &amp; confirm" data-sub="Check everything before the drive is erased.">
+        <div class="card"><h3>Installation summary</h3>
+          <div class="kv"><b>ISO file:</b><span>ubuntu-24.04-desktop-amd64.iso</span></div>
+          <div class="kv"><b>Distribution:</b><span>Ubuntu 24.04 x86_64</span></div>
+          <div class="kv"><b>Target drive:</b><span>[USB] E: (STICK) [29.8 GB] - SanDisk Ultra</span></div>
+          <div class="kv"><b>Disk size:</b><span>29.8 GB</span></div>
+          <div class="kv"><b>Disk index:</b><span>1</span></div>
+          <div class="kv"><b>Boot mode:</b><span>hybrid</span></div>
+          <div class="kv"><b>Hostname:</b><span>linux</span></div>
+          <div class="kv"><b>Username:</b><span>alice</span></div>
+          <div class="kv"><b>Timezone:</b><span>Europe/London</span></div>
+        </div>
+        <p class="warn" style="font-weight:700">⚠&nbsp; ALL DATA on the target drive will be erased permanently. This cannot be undone.</p>
+        <label><input type="checkbox" id="erase" checked> I understand — erase the target drive and install Linux</label>
+      </div>
+
+      <!-- 6 Installing -->
+      <div class="screen" data-title="Installing…" data-sub="Do not unplug the drive while this runs.">
+        <div style="font-size:16px;font-weight:700" id="phase">Writing image to disk</div>
+        <div class="progress"><i id="bar"></i></div>
+        <div class="hint" id="pct">68%</div>
+        <div class="log" id="log"></div>
+        <div class="rowline" style="justify-content:space-between"><button class="btn">Save log</button><button class="btn danger-outline">Cancel install</button></div>
+      </div>
+
+      <!-- 7 Done -->
+      <div class="screen" data-title="Done" data-sub="">
+        <div class="big-check">✓</div>
+        <div class="done-title">Installation complete!</div>
+        <p class="lead">Linux has been installed on your drive and verified.</p>
+        <div class="card"><h3>How to boot your installed Linux</h3><ul>
+          <li>Keep the drive connected and restart the computer.</li>
+          <li>Press the boot-menu key during startup (F12 / F8 / Esc).</li>
+          <li>Select this drive — GRUB appears as “Linux (Installed)”.</li>
+          <li>On first boot your user account is created automatically.</li>
+          <li>Change your password right after the first login.</li>
+        </ul></div>
+      </div>
+
+    </div>
+    <div class="nav">
+      <button class="btn" id="back">‹ Back</button>
+      <button class="btn primary" id="next">Next ›</button>
+    </div>
+  </section>
+</div>
+<p class="foot">Prototype — sample data only, nothing here installs anything. Real UI: <code>src/gui/wizard.py</code></p>
+<script>
+  const names = ["Welcome","Select ISO","Select Disk","Settings","Confirm","Installing","Done"];
+  const screens = [...document.querySelectorAll(".screen")];
+  const stepsEl = document.getElementById("steps");
+  let cur = 0, timer = null, pct = 68;
+  const bar = document.getElementById("bar"), pctEl = document.getElementById("pct"), logEl = document.getElementById("log");
+  const logLines = [
+    "[Partitioning disk] Disk partitioned. EFI/boot partition: S: | Root partition: E:",
+    "[Extracting and installing Linux] Extracting root filesystem from filesystem.squashfs...",
+    "[Extracting and installing Linux] Installed kernel and initrd to /boot.",
+    "[Configuring system] System configuration generated.",
+    "[Creating ext4 image] ext4 image created (9f2c1a44-…).",
+    "[Creating ext4 image] Image verified (fstab UUID, kernel and grub.cfg present).",
+    "[Writing image to disk] Writing to disk: 4.1 / 6.0 GB (68%)",
+  ];
+  function renderSteps(){
+    stepsEl.innerHTML = names.map((n,i)=>{
+      const cls = i < cur ? "done" : i === cur ? "now" : "";
+      const mark = i < cur ? "✓" : (i+1);
+      return `<div class="step ${cls}"><span class="n">${mark}</span><span>${n}</span></div>`;
+    }).join("");
+  }
+  function show(i){
+    cur = Math.max(0, Math.min(6, i));
+    screens.forEach((s,k)=>s.classList.toggle("active", k===cur));
+    document.getElementById("heading").innerHTML = screens[cur].dataset.title;
+    document.getElementById("subheading").textContent = screens[cur].dataset.sub || "";
+    document.getElementById("back").disabled = cur===0 || cur===5 || cur===6;
+    const next = document.getElementById("next");
+    next.textContent = cur===4 ? "Install" : cur===6 ? "Finish" : cur===5 ? "Installing…" : "Next ›";
+    next.disabled = cur===5;
+    renderSteps();
+    clearInterval(timer);
+    if(cur===5){
+      logEl.textContent = logLines.join("\n");
+      bar.style.width = pct+"%"; pctEl.textContent = pct+"%";
+      timer = setInterval(()=>{ pct = Math.min(97, pct+1); bar.style.width = pct+"%"; pctEl.textContent = pct+"%";
+        if(pct>=97) clearInterval(timer); }, 180);
+    }
+  }
+  document.getElementById("next").onclick = ()=>show(cur+1);
+  document.getElementById("back").onclick = ()=>show(cur-1);
+  stepsEl.addEventListener("click", e=>{ const s=e.target.closest(".step"); if(s) show([...stepsEl.children].indexOf(s)); });
+  const q = new URLSearchParams(location.search).get("step");
+  show(q===null?0:parseInt(q,10)||0);
+</script>
+</body>
+</html>

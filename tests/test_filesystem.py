@@ -279,3 +279,50 @@ def test_dir_size(installer, tmp_path):
     sub.mkdir()
     (sub / "b.bin").write_bytes(b"y" * 50)
     assert installer.dir_size(str(tmp_path)) == 150
+
+
+def test_verify_ext4_image_and_integration(installer, tmp_path, monkeypatch):
+    from src.core.filesystem import verify_ext4_image
+    from src.core.grub_installer import GrubInstaller
+
+    if not _mkfs() or not (shutil.which("debugfs") or os.path.exists("/usr/sbin/debugfs")):
+        pytest.skip("mkfs.ext4/debugfs not available")
+
+    # Assemble a full staging tree with the fake 7-Zip (mkfs/debugfs still real).
+    monkeypatch.setattr(tools, "find_7z", lambda: "/usr/bin/7z")
+    _fake = _fake_7z_factory([])
+    _real_run = subprocess.run
+
+    def _dispatch(cmd, **kwargs):
+        if "mkfs" in os.path.basename(str(cmd[0])) or "debugfs" in os.path.basename(str(cmd[0])):
+            return _real_run(cmd, **kwargs)
+        return _fake(cmd, **kwargs)
+
+    monkeypatch.setattr(filesystem.subprocess, "run", _dispatch)
+    staging = tmp_path / "stage"
+    ok, msg, _ = installer.assemble_rootfs("fake.iso", str(staging))
+    assert ok is True, msg
+
+    config = InstallConfig(
+        hostname="imgtest", username="alice", password="password123", swap_size_mb=16,
+    )
+    installer.generate_system_config(str(staging), config, ROOT_UUID, efi_uuid="AB12-CD34")
+    GrubInstaller().write_grub_cfg(staging / "boot" / "grub", ROOT_UUID)
+    installer.create_swapfile(str(staging), 16)
+
+    image = tmp_path / "root.img"
+    ok, _uuid = installer.create_ext4_image(
+        str(staging), str(image), 64 * 1024 * 1024, label="LINUXROOT", uuid=ROOT_UUID,
+    )
+    assert ok is True
+
+    # The image itself must contain the boot-critical files, pre-write.
+    ok, msg = verify_ext4_image(str(image), ROOT_UUID)
+    assert ok is True, msg
+
+    ok, _ = verify_ext4_image(str(image), "99999999-8888-7777-6666-555555555555")
+    assert ok is False  # wrong UUID must be caught
+
+
+def test_tool_status_includes_debugfs():
+    assert "debugfs" in tools.tool_status()

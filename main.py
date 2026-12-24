@@ -80,6 +80,7 @@ def check_deps() -> bool:
         "mkfs.ext4": "mkfs.ext4 (e2fsprogs)",
         "wsl": "WSL2 (Windows)",
         "grub-mkimage": "grub-mkimage (asset setup only)",
+        "debugfs": "debugfs (image verification, optional)",
     }
     for key, label in labels.items():
         value = status.get(key)

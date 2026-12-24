@@ -12,8 +12,10 @@ Safety invariants enforced here:
 """
 
 import ctypes
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,7 +74,7 @@ class DiskDetector:
                 return self._detect_windows()
             except Exception:
                 return self._detect_psutil()
-        return self._detect_psutil()
+        return self._detect_lsblk()
 
     @staticmethod
     def selectable(devices: list[DiskDevice]) -> list[DiskDevice]:
@@ -189,6 +191,74 @@ class DiskDetector:
             return [found[k] for k in sorted(found)]
         except Exception:
             return []
+
+    # -- Linux: lsblk (real disks, system disk marked) --------------------------
+
+    def _detect_lsblk(self) -> list[DiskDevice]:
+        """Detect physical disks via lsblk on Linux.
+
+        Index stays None (Linux partitioning is unsupported by the engine,
+        which refuses unknown indexes), but model/serial/transport are real
+        and the disk hosting / or /boot is flagged is_system so dev runs
+        can never mistake it for a removable target.
+        """
+        lsblk = shutil.which("lsblk")
+        if not lsblk:
+            return self._detect_psutil()
+        try:
+            result = subprocess.run(
+                [lsblk, "-J", "-b", "-o",
+                 "NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,RM,FSTYPE,MOUNTPOINTS"],
+                capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr or "lsblk failed")
+            payload = json.loads(result.stdout)
+        except Exception:
+            return self._detect_psutil()
+
+        devices = []
+        for dev in payload.get("blockdevices", []):
+            if dev.get("type") != "disk":
+                continue
+            children = dev.get("children") or []
+            mounts = [
+                mp for child in children
+                for mp in (child.get("mountpoints") or []) if mp
+            ]
+            is_system = any(mp == "/" or mp.startswith("/boot") for mp in mounts)
+            tran = (dev.get("tran") or "").lower()
+            try:
+                size = int(dev.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if tran == "usb":
+                media_type = "USB HDD" if size >= 256 * 1024**3 else "USB Flash"
+            elif tran == "mmc":
+                media_type = "SD Card"
+            elif tran in ("nvme", "sata", "ata", "scsi"):
+                media_type = "Internal"
+            else:
+                media_type = "External"
+            first_child = children[0] if children else {}
+            first_mount = (first_child.get("mountpoints") or [None])[0]
+            devices.append(DiskDevice(
+                index=None,
+                device_id=f"/dev/{dev.get('name', '')}",
+                drive_letter=first_mount or "",
+                label=os.path.basename(first_mount) if first_mount else "",
+                size_bytes=size,
+                model=(dev.get("model") or "").strip(),
+                vendor="",
+                media_type=media_type,
+                bus_type=tran.upper() or "Unknown",
+                filesystem=first_child.get("fstype") or dev.get("fstype") or "",
+                partition_style="",
+                is_removable=tran == "usb" or bool(dev.get("rm")),
+                is_system=is_system,
+                serial=(dev.get("serial") or "").strip(),
+            ))
+        return devices
 
     # -- fallback (dev/Linux): partitions, unknown disk index ----------------
 

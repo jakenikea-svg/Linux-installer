@@ -23,6 +23,12 @@ jobs:
       - name: Install dependencies
         run: pip install pytest ruff psutil ttkbootstrap
 
+      - name: Install GUI smoke dependencies
+        run: sudo apt-get update && sudo apt-get install -y xvfb python3-tk python3-psutil
+
+      - name: GUI smoke test (wizard must instantiate)
+        run: xvfb-run -a python3 -c "from src.gui.wizard import WizardApp; app = WizardApp(); app.update_idletasks(); assert app.step == 0; assert len(app._password_entries()) == 2; app.destroy(); print('GUI_SMOKE_OK')"
+
       - name: Lint
         run: ruff check .
 

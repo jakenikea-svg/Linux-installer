@@ -29,7 +29,7 @@ def test_find_executable_missing_returns_none():
 
 def test_tool_status_shape():
     status = tools.tool_status()
-    assert set(status) == {"7z", "mkfs.ext4", "wsl", "grub-mkimage"}
+    assert set(status) == {"7z", "mkfs.ext4", "wsl", "grub-mkimage", "debugfs"}
     for value in status.values():
         assert value is None or isinstance(value, str)
 

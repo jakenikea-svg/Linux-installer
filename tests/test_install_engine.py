@@ -88,7 +88,8 @@ class FakeGrub:
         return True, "grub ok"
 
 
-def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_mode="uefi"):
+def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_mode="uefi",
+                 image_verifier=None):
     esp = tmp_path / "esp"
     esp.mkdir(exist_ok=True)
     root_file = tmp_path / "root.img"
@@ -117,6 +118,7 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         letter_finder=lambda idx: [str(esp), str(root_file)],
         partition_offset_finder=lambda idx, n: 1024 * 1024,
         volume_serial_reader=lambda letter: 0x12345678,
+        image_verifier=image_verifier or (lambda path, uuid: (True, "verified")),
         require_admin=False,
     )
     if holder is not None:
@@ -235,3 +237,19 @@ def test_low_temp_space_rejected_before_partitioning(tmp_path, monkeypatch):
     assert ok is False
     assert "space" in msg.lower()
     assert "partition" not in calls
+
+
+def test_bad_image_never_reaches_disk_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, phases, _, root_file = _make_engine(
+        tmp_path, calls,
+        image_verifier=lambda path, uuid: (False, "Image verification failed: kernel missing"),
+    )
+    ok, msg = engine.run()
+    assert ok is False
+    assert "verification" in msg.lower()
+    assert "grub" not in calls
+    # Nothing was written to the target as a result of the bad image.
+    assert set(root_file.read_bytes()) == {0}
+    assert phases[-1] is InstallPhase.FAILED

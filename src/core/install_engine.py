@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import tools
 from .disk_manager import DiskDevice, DiskFormatter
-from .filesystem import FilesystemInstaller, InstallConfig, dir_size
+from .filesystem import FilesystemInstaller, InstallConfig, dir_size, verify_ext4_image
 from .grub_installer import GrubInstaller
 from .iso_handler import ISOHandler
 from .raw_writer import RawWriteCancelled, WindowsDiskWriter, WindowsVolumeWriter, write_stream
@@ -70,6 +70,7 @@ class InstallEngine:
         letter_finder=None,
         partition_offset_finder=None,
         volume_serial_reader=None,
+        image_verifier=None,
         require_admin: bool = True,
     ):
         self.iso_path = iso_path
@@ -95,6 +96,7 @@ class InstallEngine:
         self._letter_finder = letter_finder or DiskFormatter.find_partition_letters
         self._partition_offset_finder = partition_offset_finder or DiskFormatter.get_partition_offset
         self._volume_serial_reader = volume_serial_reader or DiskFormatter.get_volume_serial
+        self._image_verifier = image_verifier or verify_ext4_image
 
         self.iso_handler = ISOHandler(callback=self._log)
         self.iso_info = None
@@ -185,6 +187,12 @@ class InstallEngine:
             )
             if not ok:
                 return self._fail(msg, 0.65)
+
+            # Inspect the image itself before writing a single byte to disk.
+            img_ok, img_msg = self._image_verifier(image_path, self.root_uuid)
+            self._log(img_msg)
+            if not img_ok:
+                return self._fail(img_msg, 0.65)
 
             self._update(InstallPhase.WRITING_DISK, 0.7, "Writing image to disk...")
             ok, msg = self._write_image(image_path)

@@ -54,6 +54,18 @@ def find_grub_mkimage() -> str | None:
     return find_executable(["grub-mkimage", "grub2-mkimage"])
 
 
+def find_debugfs() -> str | None:
+    found = shutil.which("debugfs")
+    if found:
+        return found
+    if sys.platform != "win32":
+        for directory in _POSIX_SBIN:
+            candidate = Path(directory) / "debugfs"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def wsl_available() -> str | None:
     """Path to wsl.exe when running on Windows with WSL present."""
     if sys.platform != "win32":
@@ -84,4 +96,5 @@ def tool_status() -> dict:
         "mkfs.ext4": find_mkfs_ext4(),
         "wsl": wsl_available(),
         "grub-mkimage": find_grub_mkimage(),
+        "debugfs": find_debugfs(),
     }

@@ -83,6 +83,42 @@ def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, l
     )
 
 
+def verify_ext4_image(image_path: str, root_uuid: str) -> tuple[bool, str]:
+    """Inspect a built ext4 image (via debugfs) before it is written to disk.
+
+    Checks that /etc/fstab references the expected root UUID and that the
+    kernel and GRUB config are present inside the image. When debugfs is
+    unavailable the check is skipped (reported, not silent) and the caller
+    proceeds — the engine still verifies the target side afterwards.
+    """
+    debugfs = tools.find_debugfs()
+    if not debugfs:
+        return True, "debugfs not available; image inspection skipped."
+    if not os.path.isfile(image_path):
+        return False, f"Image not found: {image_path}"
+
+    def _debugfs(command: str) -> tuple[int, str]:
+        try:
+            result = subprocess.run(
+                [debugfs, "-R", command, image_path],
+                capture_output=True, text=True, timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return -1, str(exc)
+        return result.returncode, result.stdout or ""
+
+    rc, fstab = _debugfs("cat /etc/fstab")
+    if rc != 0 or root_uuid not in fstab:
+        return False, f"Image verification failed: /etc/fstab does not reference UUID {root_uuid}."
+
+    for required in ("/boot/vmlinuz", "/boot/grub/grub.cfg"):
+        rc, out = _debugfs(f"stat {required}")
+        if rc != 0 or "Inode:" not in out:
+            return False, f"Image verification failed: {required} missing from the image."
+
+    return True, "Image verified (fstab UUID, kernel and grub.cfg present)."
+
+
 def dir_size(path: str) -> int:
     total = 0
     for dirpath, _dirs, filenames in os.walk(path):

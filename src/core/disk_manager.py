@@ -1,39 +1,50 @@
 """
-Disk & Media Detection Module
+Disk & media detection plus diskpart partitioning.
 
-Detects ALL writable media: USB flash drives, external HDDs, SD cards,
-memory sticks, etc. Provides diskpart scripts for partitioning any target
-device with a proper Linux installation layout.
+Safety invariants enforced here:
+  * The disk that hosts the running system's boot partition is flagged
+    ``is_system`` and must never be offered as an install target.
+  * A disk index is only ever reported when it is positively known
+    (``None`` otherwise) — the installer refuses to partition a disk whose
+    index is unknown instead of guessing Disk 0.
+  * Partition scripts never format the Linux root as NTFS and never assign
+    a hardcoded drive letter.
 """
 
-import os
-import sys
-import subprocess
 import ctypes
-import psutil
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import List, Optional, Callable, Tuple
+
+import psutil
 
 
 @dataclass
 class DiskDevice:
     """Represents any writable disk device."""
-    index: int                    # Windows disk index
-    device_id: str                # \\.\PhysicalDriveN
+
+    index: int | None          # Windows disk index, None when unknown
+    device_id: str                # \\.\PhysicalDriveN or partition device
     drive_letter: str             # e.g. "E:" (first partition)
     label: str                    # Volume label
     size_bytes: int               # Total size in bytes
     model: str                    # Drive model
     vendor: str                   # Manufacturer
-    media_type: str               # "USB Flash", "USB HDD", "SD Card", "External HDD"
+    media_type: str               # "USB Flash", "USB HDD", "SD Card", ...
     bus_type: str                 # USB, SD, SATA, NVMe
     filesystem: str               # Current filesystem
     partition_style: str          # "GPT" or "MBR"
     is_removable: bool            # Removable media flag
+    is_system: bool = False       # Hosts the running OS — never a target
+    serial: str = ""
 
     @property
     def size_gb(self) -> float:
-        return self.size_bytes / (1024 ** 3)
+        return self.size_bytes / (1024**3)
 
     @property
     def display_name(self) -> str:
@@ -45,150 +56,154 @@ class DiskDevice:
                      "Internal": "[HDD]"}.get(self.media_type, "[Disk]")
         return f"{type_icon} {self.drive_letter}{label_part} [{size_str}]{model_part}"
 
+    @property
+    def is_selectable(self) -> bool:
+        """A disk may be offered as an install target only if it is not the
+        system disk and its Windows index is positively known."""
+        return not self.is_system and self.index is not None
+
 
 class DiskDetector:
-    """Detects all writable disk devices on Windows."""
+    """Detects disk devices on Windows (WMI) with a psutil fallback."""
 
-    def detect_all(self) -> List[DiskDevice]:
-        """Detect all disks that can be written to (USB, HDD, SD card, etc.)."""
-        devices = []
-
+    def detect_all(self) -> list[DiskDevice]:
         if sys.platform == "win32":
             try:
-                devices = self._detect_windows()
+                return self._detect_windows()
             except Exception:
-                devices = self._detect_fallback()
-        else:
-            devices = self._detect_linux()
+                return self._detect_psutil()
+        return self._detect_psutil()
 
+    @staticmethod
+    def selectable(devices: list[DiskDevice]) -> list[DiskDevice]:
+        return [d for d in devices if d.is_selectable]
+
+    @staticmethod
+    def _mark_system_disks(devices: list[DiskDevice], system_index: int | None) -> None:
+        if system_index is None:
+            return
+        for device in devices:
+            if device.index == system_index:
+                device.is_system = True
+
+    # -- Windows (WMI) -------------------------------------------------------
+
+    @staticmethod
+    def _system_disk_index(wmi_conn) -> int | None:
+        """Disk index hosting the boot partition, if identifiable."""
+        try:
+            for partition in wmi_conn.Win32_DiskPartition():
+                if partition.BootPartition in (True, "True", "true", 1):
+                    return int(partition.DiskIndex)
+        except Exception:
+            return None
+        return None
+
+    def _detect_windows(self) -> list[DiskDevice]:
+        import wmi
+
+        c = wmi.WMI()
+        devices = []
+        for disk in c.Win32_DiskDrive():
+            index = int(disk.Index) if disk.Index is not None else None
+            model = (disk.Model or "").strip()
+            pnp = disk.PNPDeviceID or ""
+
+            media_type = self._classify_media(disk)
+            bus_type = disk.InterfaceType or "Unknown"
+            is_removable = bool(disk.MediaType and "removable" in disk.MediaType.lower())
+            if "USB" in pnp.upper():
+                bus_type, is_removable = "USB", True
+            if "SD" in pnp.upper():
+                bus_type, is_removable = "SD", True
+
+            drive_letters = self._get_drive_letters(c, index) if index is not None else []
+            drive_letter = drive_letters[0] if drive_letters else ""
+
+            fs, label = "", ""
+            if drive_letter:
+                for vol in c.Win32_LogicalDisk(DeviceID=drive_letter):
+                    fs = vol.FileSystem or ""
+                    label = vol.VolumeName or ""
+                    break
+
+            devices.append(DiskDevice(
+                index=index,
+                device_id=disk.DeviceID or "",
+                drive_letter=drive_letter,
+                label=label,
+                size_bytes=int(disk.Size) if disk.Size else 0,
+                model=model,
+                vendor=(disk.Manufacturer or "").strip(),
+                media_type=media_type,
+                bus_type=bus_type,
+                filesystem=fs,
+                partition_style="GPT" if "GPT" in (disk.PartitionStyle or "") else "MBR",
+                is_removable=is_removable,
+                serial=(disk.SerialNumber or "").strip(),
+            ))
+
+        self._mark_system_disks(devices, self._system_disk_index(c))
         return devices
 
-    def _detect_windows(self) -> List[DiskDevice]:
-        """Detect all disks on Windows using WMI."""
-        try:
-            import wmi
-            c = wmi.WMI()
-            devices = []
-
-            for disk in c.Win32_DiskDrive():
-                index = int(disk.Index)
-                device_id = disk.DeviceID
-                size = int(disk.Size) if disk.Size else 0
-                model = (disk.Model or "").strip()
-                vendor = (disk.Manufacturer or "").strip()
-
-                # Determine media type and bus
-                media_type = self._classify_media(disk)
-                bus_type = disk.InterfaceType or "Unknown"
-                is_removable = False
-
-                if disk.MediaType and "removable" in disk.MediaType.lower():
-                    is_removable = True
-                if disk.PNPDeviceID and "USB" in disk.PNPDeviceID.upper():
-                    bus_type = "USB"
-                    is_removable = True
-                if disk.PNPDeviceID and "SD" in disk.PNPDeviceID.upper():
-                    bus_type = "SD"
-                    is_removable = True
-
-                # Get drive letters
-                drive_letters = self._get_drive_letters(c, index)
-                drive_letter = drive_letters[0] if drive_letters else ""
-
-                # Get volume info
-                fs, label = "", ""
-                if drive_letter:
-                    for vol in c.Win32_LogicalDisk(DeviceID=drive_letter):
-                        fs = vol.FileSystem or ""
-                        label = vol.VolumeName or ""
-                        break
-
-                # Determine partition style
-                partition_style = "GPT" if "GPT" in (disk.PartitionStyle or "") else "MBR"
-
-                dev = DiskDevice(
-                    index=index,
-                    device_id=device_id,
-                    drive_letter=drive_letter,
-                    label=label,
-                    size_bytes=size,
-                    model=model,
-                    vendor=vendor,
-                    media_type=media_type,
-                    bus_type=bus_type,
-                    filesystem=fs,
-                    partition_style=partition_style,
-                    is_removable=is_removable,
-                )
-                devices.append(dev)
-
-            return devices
-
-        except ImportError:
-            return self._detect_fallback()
-
     def _classify_media(self, disk) -> str:
-        """Classify the media type based on disk properties."""
         model_lower = (disk.Model or "").lower()
         pnp = (disk.PNPDeviceID or "").upper()
         media = (disk.MediaType or "").lower()
         interface = (disk.InterfaceType or "").upper()
         size_gb = (int(disk.Size) if disk.Size else 0) / (1024**3)
 
-        # SD Card detection
-        if "SD" in pnp or "SDCARD" in pnp or "MMC" in pnp:
+        if "SD" in pnp or "MMC" in pnp:
             return "SD Card"
-
-        # USB detection
         if "USB" in pnp:
-            if size_gb < 256:
-                return "USB Flash"
-            else:
-                return "USB HDD"
-
-        # Removable media
+            return "USB HDD" if size_gb >= 256 else "USB Flash"
         if "removable" in media:
             return "USB Flash"
-
-        # External vs Internal
         if interface == "USB":
             return "USB HDD"
-
         if "EXTERNAL" in model_lower or "EXPANSION" in model_lower or "ELEMENTS" in model_lower:
             return "External HDD"
-
         return "Internal"
 
-    def _get_drive_letters(self, wmi_conn, disk_index: int) -> List[str]:
-        """Map disk index to drive letters."""
-        letters = []
+    @staticmethod
+    def _partition_number(device_id: str) -> int:
+        match = re.search(r"Partition #(\d+)", device_id or "")
+        return int(match.group(1)) if match else 0
+
+    def _get_drive_letters(self, wmi_conn, disk_index: int) -> list[str]:
+        """Map one disk's partitions to drive letters, in partition order."""
         try:
+            wanted = {}
             for partition in wmi_conn.Win32_DiskPartition():
                 if partition.DiskIndex == disk_index:
-                    for logical in wmi_conn.Win32_LogicalDiskToPartition():
-                        ant = str(logical.Antecedent)
-                        dep = str(logical.Dependent)
-                        if partition.DeviceID in ant:
-                            # Extract drive letter from Dependent
-                            for part in dep.split('"'):
-                                if len(part) == 2 and part[1] == ":":
-                                    letters.append(part)
-                                    break
-        except Exception:
-            pass
-        return letters
+                    wanted[partition.DeviceID] = self._partition_number(partition.DeviceID)
 
-    def _detect_fallback(self) -> List[DiskDevice]:
-        """Fallback using psutil."""
+            found = {}
+            for logical in wmi_conn.Win32_LogicalDiskToPartition():
+                match = re.search(r'DeviceID="([^"]+)"', str(logical.Antecedent))
+                if not match or match.group(1) not in wanted:
+                    continue
+                letter_match = re.search(r'DeviceID="([A-Za-z]:)"', str(logical.Dependent))
+                if letter_match:
+                    found[wanted[match.group(1)]] = letter_match.group(1)
+            return [found[k] for k in sorted(found)]
+        except Exception:
+            return []
+
+    # -- fallback (dev/Linux): partitions, unknown disk index ----------------
+
+    def _detect_psutil(self) -> list[DiskDevice]:
+        """Best-effort partition listing. Index is always None here: without
+        WMI we cannot know which physical disk a partition belongs to, and
+        the installer must refuse unknown targets rather than guess."""
         devices = []
         for partition in psutil.disk_partitions(all=True):
             try:
                 usage = psutil.disk_usage(partition.mountpoint)
-            except (PermissionError, FileNotFoundError):
+            except (PermissionError, FileNotFoundError, OSError):
                 continue
-
-            dev = DiskDevice(
-                index=0,
+            devices.append(DiskDevice(
+                index=None,
                 device_id=partition.device,
                 drive_letter=partition.mountpoint.rstrip("\\"),
                 label="",
@@ -200,144 +215,159 @@ class DiskDetector:
                 filesystem=partition.fstype,
                 partition_style="MBR",
                 is_removable=True,
-            )
-            devices.append(dev)
+            ))
         return devices
 
-    def _detect_linux(self) -> List[DiskDevice]:
-        """Detect disks on Linux (dev/testing)."""
-        devices = []
-        for partition in psutil.disk_partitions(all=True):
-            try:
-                usage = psutil.disk_usage(partition.mountpoint)
-            except (PermissionError, FileNotFoundError):
-                continue
-
-            dev = DiskDevice(
-                index=0,
-                device_id=partition.device,
-                drive_letter=partition.mountpoint,
-                label=os.path.basename(partition.mountpoint),
-                size_bytes=usage.total,
-                model="Disk",
-                vendor="",
-                media_type="External",
-                bus_type="USB",
-                filesystem=partition.fstype,
-                partition_style="MBR",
-                is_removable=True,
-            )
-            devices.append(dev)
-        return devices
+    # Backwards-compatible private aliases
+    _detect_fallback = _detect_psutil
+    _detect_linux = _detect_psutil
 
 
 class DiskFormatter:
     """
-    Partitions and formats a target disk for Linux installation.
+    Partitions a target disk for Linux installation via diskpart.
 
-    Layout for UEFI systems (GPT):
-      - Partition 1: EFI System Partition (FAT32, 512MB)
-      - Partition 2: swap (optional, 2GB)
-      - Partition 3: Root filesystem (ext4, rest of disk)
+    Layouts (root is left raw/unformatted — the ext4 image is written to it
+    later; Windows cannot format ext4 and must not touch the root with NTFS):
 
-    Layout for BIOS systems (MBR):
-      - Partition 1: /boot (ext2, 512MB) — GRUB goes here
-      - Partition 2: swap (optional, 2GB)
-      - Partition 3: Root filesystem (ext4, rest of disk)
-
-    Layout for Hybrid (GPT with BIOS boot):
-      - Partition 1: EFI System Partition (FAT32, 512MB)
-      - Partition 2: BIOS Boot Partition (1MB, no FS)
-      - Partition 3: swap (optional, 2GB)
-      - Partition 4: Root filesystem (ext4, rest of disk)
+    UEFI (GPT):   EFI FAT32 | root (raw)
+    BIOS (MBR):   boot FAT32 (active) | root (raw)
+    Hybrid (GPT): EFI FAT32 | BIOS-boot 16MB | root (raw)
     """
 
+    EFI_LABEL = "EFI"
+    BOOT_LABEL = "BOOT"
+    BIOS_BOOT_GUID = "21686148-6449-6E6F-744E-656564454649"
+
     @staticmethod
-    def create_diskpart_script_uefi(disk_index: int, efi_mb: int = 512, swap_mb: int = 2048) -> str:
-        """GPT layout for UEFI boot."""
+    def create_diskpart_script_uefi(disk_index: int, efi_mb: int = 512) -> str:
         return f"""select disk {disk_index}
 clean
 convert gpt
 create partition efi size={efi_mb}
-format fs=fat32 quick label="EFI"
-assign letter=S
-create partition primary size={swap_mb}
-set id=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F
+format fs=fat32 quick label="{DiskFormatter.EFI_LABEL}"
+assign
 create partition primary
-format fs=ntfs quick label="LINUXROOT"
 assign
 exit
 """
 
     @staticmethod
-    def create_diskpart_script_bios(disk_index: int, boot_mb: int = 512, swap_mb: int = 2048) -> str:
-        """MBR layout for BIOS boot."""
+    def create_diskpart_script_bios(disk_index: int, boot_mb: int = 512) -> str:
         return f"""select disk {disk_index}
 clean
 convert mbr
 create partition primary size={boot_mb}
-format fs=fat32 quick label="BOOT"
+format fs=fat32 quick label="{DiskFormatter.BOOT_LABEL}"
 active
-assign letter=S
-create partition primary size={swap_mb}
+assign
 create partition primary
-format fs=ntfs quick label="LINUXROOT"
 assign
 exit
 """
 
     @staticmethod
-    def create_diskpart_script_hybrid(disk_index: int, efi_mb: int = 512, swap_mb: int = 2048) -> str:
-        """Hybrid GPT layout for both UEFI and BIOS boot."""
+    def create_diskpart_script_hybrid(disk_index: int, efi_mb: int = 512, bios_boot_mb: int = 16) -> str:
         return f"""select disk {disk_index}
 clean
 convert gpt
 create partition efi size={efi_mb}
-format fs=fat32 quick label="EFI"
-assign letter=S
-create partition primary size=16
-set id=21686148-6449-6E6F-744E-656564454649
-create partition primary size={swap_mb}
-set id=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F
+format fs=fat32 quick label="{DiskFormatter.EFI_LABEL}"
+assign
+create partition primary size={bios_boot_mb}
+set id={DiskFormatter.BIOS_BOOT_GUID}
 create partition primary
-format fs=ntfs quick label="LINUXROOT"
 assign
 exit
 """
 
     @staticmethod
-    def run_diskpart(script: str, callback: Optional[Callable] = None) -> Tuple[bool, str]:
-        """Execute a diskpart script (requires admin)."""
-        script_path = os.path.join(os.environ.get("TEMP", "/tmp"), "linuxinst_diskpart.txt")
-        with open(script_path, "w") as f:
-            f.write(script)
-
+    def run_diskpart(script: str, callback: Callable | None = None) -> tuple[bool, str]:
+        """Execute a diskpart script (Windows, admin required)."""
+        script_path = None
         try:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".txt", prefix="linuxinst_diskpart_",
+                delete=False, dir=os.environ.get("TEMP", "/tmp"),
+            ) as handle:
+                handle.write(script)
+                script_path = handle.name
+
             if callback:
                 callback("Partitioning disk...")
             result = subprocess.run(
                 ["diskpart", "/s", script_path],
-                capture_output=True, text=True, timeout=120, shell=True,
+                capture_output=True, text=True, timeout=120,
             )
-            try:
-                os.remove(script_path)
-            except OSError:
-                pass
-
             success = result.returncode == 0
-            output = result.stdout + result.stderr
+            output = (result.stdout or "") + (result.stderr or "")
             if callback:
                 callback("Partitioning complete." if success else f"Partitioning failed: {output[:200]}")
             return success, output
-
         except subprocess.TimeoutExpired:
             return False, "Diskpart timed out."
-        except Exception as e:
-            return False, str(e)
+        except FileNotFoundError:
+            return False, "diskpart not found (partitioning is Windows-only)."
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user as text
+            return False, str(exc)
+        finally:
+            if script_path:
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
+
+    # -- post-partition identification ----------------------------------------
+
+    @staticmethod
+    def format_fat_serial(serial: int) -> str:
+        """Format a FAT volume serial the way fstab expects: XXXX-XXXX."""
+        return f"{(serial >> 16) & 0xFFFF:04X}-{serial & 0xFFFF:04X}"
+
+    @staticmethod
+    def get_volume_serial(letter: str) -> int:
+        """Volume serial number for a drive letter (Windows only)."""
+        if sys.platform != "win32":
+            raise RuntimeError("Volume serials are only available on Windows.")
+        serial = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            f"{letter}\\".rstrip("\\") + "\\", None, 0,
+            ctypes.byref(serial), None, None, None, 0,
+        )
+        if not ok:
+            raise OSError(f"GetVolumeInformation failed for {letter}")
+        return serial.value
+
+    @staticmethod
+    def find_partition_letters(disk_index: int) -> list[str]:
+        """Drive letters of a disk's partitions, in partition order (WMI)."""
+        if sys.platform != "win32":
+            raise RuntimeError("Partition lookup is Windows-only.")
+        import wmi
+
+        return DiskDetector()._get_drive_letters(wmi.WMI(), disk_index)
+
+    @staticmethod
+    def get_partition_offset(disk_index: int, partition_number: int) -> int | None:
+        """Byte offset of a partition (1-based number) via WMI, if known."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import wmi
+
+            for partition in wmi.WMI().Win32_DiskPartition():
+                if partition.DiskIndex != disk_index:
+                    continue
+                if DiskDetector._partition_number(partition.DeviceID) == partition_number - 1:
+                    return int(partition.StartingOffset)
+        except Exception:
+            return None
+        return None
+
+    # -- privileges ------------------------------------------------------------
 
     @staticmethod
     def is_admin() -> bool:
-        """Check admin privileges."""
         try:
             if sys.platform == "win32":
                 return ctypes.windll.shell32.IsUserAnAdmin() != 0
@@ -346,14 +376,15 @@ exit
             return False
 
     @staticmethod
-    def relaunch_as_admin():
-        """UAC elevation."""
+    def relaunch_as_admin() -> bool:
+        """Request UAC elevation. Returns True only if actually launched."""
         if sys.platform != "win32":
-            return
+            return False
         try:
-            ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable, " ".join(sys.argv), None, 1
+            result = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable,
+                subprocess.list2cmdline(sys.argv), None, 1,
             )
-            sys.exit(0)
+            return int(result) > 32
         except Exception:
-            pass
+            return False

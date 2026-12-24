@@ -1,121 +1,125 @@
 # Linux OS Installer
 
-**Installs Linux from an ISO directly onto a drive** — USB, HDD, SD card. Not a bootable USB maker — this actually INSTALLS the OS and sets up GRUB, like the Windows installer does.
+**Installs Linux from an ISO directly onto a drive** — USB stick, external HDD/SSD, SD card. It extracts the OS, builds a real ext4 filesystem, writes it to the target's root partition, and installs GRUB — like a proper OS installer, not a bootable-USB maker.
 
----
+> ⚠️ **This tool erases the target disk completely.** Your system disk is detected and locked out of the target list, but double-check the drive you select. Back up anything you care about first.
 
-## How to Get the .exe (3 Ways)
+## How it works
 
-### Way 1: GitHub Actions (Easiest — Compiles Online for Free)
+| Step | What happens |
+|------|--------------|
+| 1 | Preflight checks (admin rights, 7-Zip, `mkfs.ext4`/WSL2, space, target is not the system disk) — nothing destructive happens before these pass |
+| 2 | The target is partitioned with diskpart: EFI (FAT32) + Linux root. Hybrid adds a BIOS-boot partition |
+| 3 | The ISO's squashfs root filesystem is extracted into a staging tree, kernel + initrd are paired and copied to `/boot` |
+| 4 | System config is generated against a fresh root UUID: fstab, hostname, timezone, keyboard, network, swapfile, first-boot user script |
+| 5 | An ext4 image of the staging tree is built (`mkfs.ext4`) and written raw to the root partition |
+| 6 | GRUB is installed **after** extraction: EFI binary + modules on the ESP, `grub.cfg` pointing at `root=UUID=…`; in BIOS modes the real boot code (`boot.img`/`core.img`) is written to the disk |
+| 7 | The result is verified (bootloader present, config references the installed UUID, kernel present). **Verification failure = failed install** — the wizard never reports success for an unbootable drive |
 
-This is how you compile it online. You don't need Windows or Python installed.
+## Supported ISOs
 
-**Step by step:**
+Squashfs-based live images on x86_64:
 
-1. **Create a GitHub account** (free) at https://github.com/signup
-2. **Create a new repository**:
-   - Click the **+** icon → **New repository**
-   - Name it `linux-installer`
-   - Make it Private or Public
-   - Click **Create repository**
-3. **Upload the code**:
-   - Click **uploading an existing file**
-   - Drag the entire `linux-usb-installer` folder contents into the browser
-   - Or use git: `git push origin main`
-4. **Wait for the build** (starts automatically):
-   - Go to the **Actions** tab in your repo
-   - You'll see "Build Windows .exe" running
-   - Wait ~3 minutes until it shows a green checkmark ✓
-5. **Download the .exe**:
-   - Click the completed workflow run
-   - Scroll down to **Artifacts**
-   - Click **LinuxOSInstaller-exe** to download the .exe
+- **Ubuntu family** (casper: Ubuntu, Mint, Pop!_OS, Zorin, Elementary…)
+- **Debian-live family** (Debian, Kali, MX…)
+- **Archiso** (Arch, Manjaro)
 
-That's it. You now have `LinuxOSInstaller.exe`.
+ISOs without a squashfs rootfs (e.g. Fedora's netinstall-style images) now fail with a clear "unsupported" message instead of a fake success. That constraint is deliberate — copying live-media files to a partition does not produce an installed system.
 
-### Way 2: Build on Your Own Windows PC
+## Requirements
 
-If you have a Windows computer:
+- **Windows 10/11** (the packaged .exe targets Windows; partitioning uses diskpart), run elevated — the built .exe requests admin via its UAC manifest
+- **7-Zip** — https://7-zip.org
+- **`mkfs.ext4`** — on Windows via **WSL2**: install WSL2 (`wsl --install`), then inside it `sudo apt install e2fsprogs`. On Linux, install `e2fsprogs` directly
+- A target drive of **8 GB or more** (the extracted system is much larger than the ISO)
+- Python 3.10+ only if you run/build from source
+
+## Getting the .exe
+
+### GitHub Actions (easiest)
+
+1. Open the **Actions** tab of this repository and wait for the latest run of *CI + Build Windows .exe* to go green (it runs lint + tests first, then builds).
+2. Open the run and download the **`LinuxOSInstaller-exe`** artifact — that's `LinuxOSInstaller.exe`.
+
+### Build it yourself (Windows)
 
 ```cmd
-:: 1. Install Python from python.org
-:: 2. Install 7-Zip from 7-zip.org
-:: 3. Open Command Prompt and run:
-
-pip install pyinstaller ttkbootstrap psutil requests Pillow
-cd linux-usb-installer
-pyinstaller --onefile --name LinuxOSInstaller --noconfirm --collect-all ttkbootstrap main.py
-
-:: The .exe will be in dist\LinuxOSInstaller.exe
+pip install -r requirements-build.txt
+python build.py --onefile
+:: Output: dist\LinuxOSInstaller.exe
 ```
 
-### Way 3: Use Google Colab (Free)
+Optional but recommended: generate bundled GRUB assets on a Linux machine first (`python setup_grub_assets.py`, needs `grub-efi-amd64-bin` + `grub-pc-bin`). Without them, the installer falls back to each ISO's own GRUB binaries, and BIOS-only mode is unavailable.
 
-Open https://colab.research.google.com and paste this in a cell:
+## Usage
 
-```python
-!apt-get update && apt-get install -y python3-pip
-!pip install pyinstaller ttkbootstrap psutil requests Pillow
-# Upload your code files, then:
-!pyinstaller --onefile --name LinuxOSInstaller main.py
-# Download the .exe from the files panel
+### GUI
+
+Run the .exe (it requests elevation), then follow the wizard: ISO → target drive (system disk locked) → boot mode + hostname/username/password/timezone → confirm → install. The log can be saved from the install screen for bug reports.
+
+### CLI
+
+```cmd
+python main.py --check
+python main.py --cli --iso ubuntu-24.04.iso --disk 1 --boot-mode hybrid ^
+    --hostname box1 --username alice --timezone Europe/London ^
+    --password-env INSTALLER_PW --assume-yes
+python main.py --cli --dry-run --iso ubuntu-24.04.iso --disk 1 --password-env INSTALLER_PW
 ```
 
-> **Note**: Google Colab runs Linux, so it produces a Linux binary, not a Windows .exe. For a Windows .exe, use GitHub Actions (Way 1).
+Exit codes: `0` success · `1` install/dependency failure · `2` usage/validation error. `--disk` refers to the Windows disk index printed by the CLI; the system disk is refused. Prefer `--password-env` over `--password` (shell history).
 
----
+## Boot modes & Secure Boot
 
-## How to Use the .exe
+- **Hybrid** (recommended): GPT with both EFI and BIOS-boot partitions.
+- **UEFI**: GPT, EFI only.
+- **BIOS**: MBR. Requires bundled BIOS GRUB assets (`setup_grub_assets.py`) — the installer checks this *before* partitioning and refuses BIOS mode without them.
 
-1. Make sure **7-Zip** is installed (https://7-zip.org)
-2. **Right-click** `LinuxOSInstaller.exe` → **Run as administrator**
-3. Follow the wizard:
-   - Select your downloaded Linux ISO
-   - Choose your target drive (USB, HDD, SD card)
-   - Pick boot mode (Hybrid recommended)
-   - Click **Install**
-4. When done, boot from the drive — Linux is installed and ready!
+Secure Boot: when the ISO ships a signed shim, it is used. A bundled unsigned GRUB may require Secure Boot to be disabled — if the drive doesn't appear in the boot menu, check that first.
 
----
+## Troubleshooting
 
-## What It Does
+| Symptom | Fix |
+|---------|-----|
+| "7-Zip is required but was not found" | Install 7-Zip, then restart the app |
+| "mkfs.ext4 not found" | `sudo apt install e2fsprogs` (Linux), or install WSL2 + e2fsprogs (Windows) |
+| Disk shows "index ?" / not selectable | Its Windows disk index couldn't be determined (WMI missing). Run `pip install WMI` from source, or use the .exe |
+| Drive won't boot, Secure Boot on | Try a shim-providing ISO or disable Secure Boot for the unsigned bundled GRUB |
+| Something else failed | Save the installation log from the wizard and open an issue with it |
 
-| Step | What Happens |
-|------|-------------|
-| 1 | Partitions the target drive (EFI + Swap + Root) |
-| 2 | Extracts the full OS from the ISO's squashfs |
-| 3 | Installs GRUB bootloader for UEFI/BIOS boot |
-| 4 | Copies kernel (vmlinuz) and initrd to /boot/ |
-| 5 | Configures fstab, hostname, networking |
-| 6 | Sets up first-boot script to create your user |
-| 7 | Boots into installed Linux directly |
+## Known limitations
 
----
+- Partitioning is Windows-only (diskpart). Running from source on Linux is supported for development/testing of the filesystem/GRUB stages, not for partitioning real disks.
+- The Windows raw-write paths are isolated behind testable seams but are **not** exercised against real hardware in CI — first real-hardware reports are welcome.
+- Only squashfs-based live ISOs are supported (see above).
 
-## Supported Media & Distros
+## Development
 
-**Media**: USB flash drive, external HDD/SSD, SD card, memory stick, internal drive
+```bash
+pip install -e ".[dev]"   # or: pip install pytest ruff psutil ttkbootstrap
+ruff check .
+python -m pytest -q
+```
 
-**Distros**: Ubuntu, Debian, Linux Mint, Fedora, CentOS, Rocky, Alma, Arch, Manjaro, openSUSE, Kali, Pop!_OS, Zorin, MX Linux, Alpine, Gentoo, Void, and more. Unknown distros get generic boot entries.
-
----
-
-## Project Structure
+Project layout:
 
 ```
-linux-usb-installer/
-├── main.py                      # Entry point
-├── build.py                     # Build script
-├── setup_grub_assets.py         # GRUB binary setup (run on Linux)
-├── requirements.txt
-├── .github/workflows/build.yml  # ← Online build (GitHub Actions)
-└── src/
-    ├── core/
-    │   ├── disk_manager.py      # Detect all disk types
-    │   ├── filesystem.py        # Extract OS, install to disk
-    │   ├── grub_installer.py    # Install GRUB bootloader
-    │   ├── iso_handler.py       # ISO validation & analysis
-    │   └── install_engine.py    # Full install pipeline
-    └── gui/
-        └── wizard.py            # 7-step wizard GUI
+main.py                     # entry point (--check / --cli / GUI), exit codes
+build.py                    # single-source PyInstaller build
+setup_grub_assets.py        # generate bundled GRUB binaries (Linux)
+src/core/
+  validation.py             # hostname/username/password/timezone rules
+  tools.py                  # 7-Zip / mkfs.ext4 / WSL discovery
+  disk_manager.py           # disk detection (system-disk lockout), diskpart scripts
+  iso_handler.py            # ISO validation & analysis
+  filesystem.py             # staging assembly, config generation, ext4 imaging
+  grub_installer.py         # EFI/BIOS GRUB installation
+  raw_writer.py             # raw partition/disk writes (file + Windows)
+  install_engine.py         # preflight → partition → extract → image → write → GRUB → verify
+src/gui/wizard.py           # 7-step wizard (sidebar layout, queued worker updates)
+tests/                      # pytest suite — logic tested with fakes at every destructive seam
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

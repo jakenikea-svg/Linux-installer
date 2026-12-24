@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# PyInstaller output
+build/
+dist/
+*.spec
+*.exe
+
+# Generated GRUB binaries (regenerate with setup_grub_assets.py)
+assets/grub/*
+!assets/grub/README.txt
+
+*.log
+.DS_Store

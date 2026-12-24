@@ -1,226 +1,211 @@
 """
-GRUB Bootloader Installer for Installed OS
+GRUB bootloader installation for the *installed* system.
 
-Unlike the previous loopback approach, this installs GRUB to boot
-the OS that has been EXTRACTED and INSTALLED on the target disk.
+Order matters: this runs after the rootfs has been assembled. The EFI
+binary is taken from bundled assets when present, otherwise from the
+extracted system itself (including signed-shim layouts). Missing binaries
+are a hard failure — the old version logged a note and reported success.
 
-GRUB boots the kernel and initrd directly from the root partition,
-not from a loopback-mounted ISO. This is how a real Linux install works.
+BIOS boot writes real boot code: ``boot.img[0:446]`` at sector 0 (keeping
+the partition table intact) and ``core.img`` at the BIOS boot offset
+(sector 1 on MBR, the BIOS-boot partition on GPT), through a RawWriter.
 """
 
-import os
-import sys
 import shutil
-from typing import Optional, Callable, Tuple
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 
-class GrubInstaller:
-    """
-    Installs GRUB bootloader for a fully installed Linux system.
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
 
-    Supports:
-      - UEFI boot (grubx64.efi on EFI System Partition)
-      - BIOS boot (boot sector + stage2 on disk)
-      - Hybrid (both)
-    """
 
-    ASSETS_DIR = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "assets", "grub"
+def resolve_assets_dir(
+    explicit=None,
+    _frozen: bool = False,
+    _meipass=None,
+    _exe_dir=None,
+    _repo_root=None,
+) -> Path:
+    """Locate the bundled GRUB assets directory.
+
+    Frozen (PyInstaller) builds look under ``sys._MEIPASS`` first, then
+    next to the executable (``_internal`` layout included); a source
+    checkout falls back to ``<repo>/assets/grub``.
+    """
+    if explicit:
+        return Path(explicit)
+    candidates = []
+    if _frozen:
+        if _meipass:
+            candidates.append(Path(_meipass) / "assets" / "grub")
+        if _exe_dir:
+            candidates.append(Path(_exe_dir) / "_internal" / "assets" / "grub")
+            candidates.append(Path(_exe_dir) / "assets" / "grub")
+    candidates.append(Path(_repo_root or _REPO_ROOT) / "assets" / "grub")
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[-1]
+
+
+_REPO_ROOT = _repo_root()
+_FROZEN = getattr(sys, "frozen", False)
+
+
+def _default_assets_dir() -> Path:
+    return resolve_assets_dir(
+        _frozen=_FROZEN,
+        _meipass=getattr(sys, "_MEIPASS", None),
+        _exe_dir=str(Path(sys.executable).resolve().parent) if _FROZEN else None,
+        _repo_root=str(_REPO_ROOT),
     )
-    if getattr(sys, 'frozen', False):
-        ASSETS_DIR = os.path.join(os.path.dirname(sys.executable), "assets", "grub")
+
+
+@dataclass
+class EfiBootloader:
+    """An EFI boot binary found in assets or in the extracted system."""
+
+    boot_binary: Path               # copied to EFI/Boot/BOOTX64.EFI
+    grub_binary: Path | None = None   # copied alongside (shim setups)
+    modules_dir: Path | None = None
+    is_shim: bool = False
+
+
+class GrubInstaller:
+    """Installs GRUB (UEFI and/or BIOS) for an assembled rootfs."""
 
     def __init__(
         self,
-        efi_mount: str = "S:",
-        root_mount: str = "",
-        boot_mode: str = "hybrid",
-        distro_type: str = "casper",
-        callback: Optional[Callable] = None,
+        efi_mount: str = "",
+        boot_mode: str = "uefi",
+        assets_dir=None,
+        callback: Callable | None = None,
     ):
         self.efi_mount = efi_mount
-        self.root_mount = root_mount
         self.boot_mode = boot_mode
-        self.distro_type = distro_type
+        self.assets_dir = Path(assets_dir) if assets_dir else _default_assets_dir()
         self.callback = callback or (lambda x: None)
 
     def _log(self, msg: str):
         self.callback(msg)
 
-    def install(self) -> Tuple[bool, str]:
-        """Install GRUB to the target disk."""
-        self._log("Installing GRUB bootloader...")
+    # -- locating binaries ------------------------------------------------------
 
-        assets_exist = os.path.isdir(self.ASSETS_DIR) and \
-                       os.path.isfile(os.path.join(self.ASSETS_DIR, "grubx64.efi"))
+    def locate_efi_bootloader(self, staging_dir: str) -> EfiBootloader | None:
+        staging = Path(staging_dir)
+        staged_mods = staging / "usr" / "lib" / "grub" / "x86_64-efi"
+        modules = staged_mods if staged_mods.is_dir() else None
+        staged_grubs = sorted(staging.glob("boot/efi/EFI/*/grubx64.efi"))
 
-        if assets_exist:
-            if self.boot_mode in ("uefi", "hybrid"):
-                self._install_uefi()
-            if self.boot_mode in ("bios", "hybrid"):
-                self._install_bios()
-        else:
-            self._log("Bundled GRUB assets not found.")
-            self._log("Attempting to use ISO's built-in EFI boot files...")
-            self._install_from_iso()
+        # 1. Signed shim from the ISO itself — the only choice that boots
+        #    with Secure Boot enabled, so it outranks bundled assets.
+        shim_patterns = [
+            "usr/lib/shim/shimx64.efi.signed",
+            "usr/lib/shim/shimx64.efi",
+            "boot/efi/EFI/*/shimx64.efi",
+            "boot/efi/EFI/*/shim.efi.signed",
+        ]
+        for pattern in shim_patterns:
+            for shim in sorted(staging.glob(pattern)):
+                grub = shim.parent / "grubx64.efi"
+                if not grub.is_file() and staged_grubs:
+                    grub = staged_grubs[0]
+                return EfiBootloader(
+                    boot_binary=shim,
+                    grub_binary=grub if grub.is_file() else None,
+                    modules_dir=modules,
+                    is_shim=True,
+                )
 
-        # Always write grub.cfg
-        self._write_grub_cfg()
+        # 2. GRUB shipped in the extracted system's EFI partition.
+        for candidate in staged_grubs:
+            return EfiBootloader(boot_binary=candidate, modules_dir=modules)
 
-        self._log("GRUB installation complete.")
-        return True, "GRUB installed."
+        # 3. Bundled assets.
+        assets_efi = self.assets_dir / "grubx64.efi"
+        assets_mods = self.assets_dir / "x86_64-efi"
+        if assets_efi.is_file():
+            return EfiBootloader(
+                boot_binary=assets_efi,
+                modules_dir=assets_mods if assets_mods.is_dir() else modules,
+            )
 
-    def _install_uefi(self):
-        """Install GRUB for UEFI boot using bundled assets."""
-        self._log("Setting up UEFI boot...")
+        # 4. Monolithic binary in the extracted system.
+        direct = staging / "usr" / "lib" / "grub" / "x86_64-efi" / "grubx64.efi"
+        if direct.is_file():
+            return EfiBootloader(boot_binary=direct, modules_dir=modules)
+        return None
 
-        efi_root = os.path.join(self.efi_mount, os.sep)
-        efi_boot_dir = os.path.join(efi_root, "EFI", "Boot")
-        efi_linux_dir = os.path.join(efi_root, "EFI", "Linux")
-        os.makedirs(efi_boot_dir, exist_ok=True)
-        os.makedirs(efi_linux_dir, exist_ok=True)
+    def bios_assets_available(self) -> bool:
+        pc = self.assets_dir / "i386-pc"
+        return (pc / "boot.img").is_file() and (pc / "core.img").is_file()
 
-        # Copy the UEFI boot loader
-        src = os.path.join(self.ASSETS_DIR, "grubx64.efi")
-        if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(efi_boot_dir, "BOOTX64.EFI"))
-            shutil.copy2(src, os.path.join(efi_linux_dir, "grubx64.efi"))
-            self._log("Copied grubx64.efi to EFI partition.")
+    # -- UEFI --------------------------------------------------------------------
 
-        # Copy 32-bit UEFI if available
-        src32 = os.path.join(self.ASSETS_DIR, "grubia32.efi")
-        if os.path.isfile(src32):
-            shutil.copy2(src32, os.path.join(efi_boot_dir, "BOOTIA32.EFI"))
-            self._log("Copied grubia32.efi (32-bit UEFI).")
+    def install_uefi(self, staging_dir: str, efi_mount: str) -> tuple[bool, str]:
+        located = self.locate_efi_bootloader(staging_dir)
+        if located is None:
+            return False, (
+                "No GRUB EFI binary found (not in bundled assets and not in "
+                "the extracted system). Run setup_grub_assets.py and rebuild, "
+                "or use an ISO that ships grubx64.efi."
+            )
 
-        # Copy UEFI GRUB modules
-        mod_src = os.path.join(self.ASSETS_DIR, "x86_64-efi")
-        if os.path.isdir(mod_src):
-            mod_dst = os.path.join(efi_root, "grub", "x86_64-efi")
-            if os.path.exists(mod_dst):
+        esp = Path(efi_mount)
+        boot_dir = esp / "EFI" / "Boot"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(located.boot_binary, boot_dir / "BOOTX64.EFI")
+        if located.grub_binary and located.grub_binary != located.boot_binary:
+            shutil.copy2(located.grub_binary, boot_dir / "grubx64.efi")
+        self._log("Copied GRUB EFI binary to the EFI system partition.")
+
+        if located.modules_dir:
+            mod_dst = esp / "grub" / "x86_64-efi"
+            if mod_dst.exists():
                 shutil.rmtree(mod_dst)
-            shutil.copytree(mod_src, mod_dst)
+            shutil.copytree(located.modules_dir, mod_dst)
             self._log("Copied UEFI GRUB modules.")
 
-        # Copy Unicode font
-        font_src = os.path.join(self.ASSETS_DIR, "unicode.pf2")
-        if os.path.isfile(font_src):
-            grub_dir = os.path.join(efi_root, "grub", "fonts")
-            os.makedirs(grub_dir, exist_ok=True)
-            shutil.copy2(font_src, os.path.join(grub_dir, "unicode.pf2"))
+        font_src = self.assets_dir / "unicode.pf2"
+        if not font_src.is_file():
+            staged_font = Path(staging_dir) / "usr" / "share" / "grub" / "unicode.pf2"
+            font_src = staged_font if staged_font.is_file() else font_src
+        if font_src.is_file():
+            fonts_dir = esp / "grub" / "fonts"
+            fonts_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(font_src, fonts_dir / "unicode.pf2")
+        return True, "UEFI GRUB installed."
 
-        # Copy fonts from root partition if available
-        if self.root_mount:
-            root_grub_fonts = os.path.join(self.root_mount, "usr", "share", "grub", "unicode.pf2")
-            if os.path.isfile(root_grub_fonts):
-                grub_dir = os.path.join(efi_root, "grub", "fonts")
-                os.makedirs(grub_dir, exist_ok=True)
-                shutil.copy2(root_grub_fonts, os.path.join(grub_dir, "unicode.pf2"))
+    # -- BIOS ----------------------------------------------------------------------
 
-    def _install_bios(self):
-        """Install GRUB for BIOS boot using bundled assets."""
-        self._log("Setting up BIOS boot...")
+    def install_bios(self, writer, bios_offset: int = 512) -> tuple[bool, str]:
+        """Write boot.img (first 446 bytes only) + core.img via a RawWriter."""
+        pc = self.assets_dir / "i386-pc"
+        boot_img = pc / "boot.img"
+        core_img = pc / "core.img"
+        if not boot_img.is_file() or not core_img.is_file():
+            return False, (
+                "BIOS GRUB assets (i386-pc/boot.img, core.img) not found. "
+                "Run setup_grub_assets.py on Linux and rebuild."
+            )
+        if writer is None:
+            return False, "BIOS GRUB install requires a raw disk writer."
 
-        efi_root = os.path.join(self.efi_mount, os.sep)
+        boot_code = boot_img.read_bytes()[:446]
+        if len(boot_code) < 446:
+            return False, f"boot.img too small ({len(boot_code)} bytes)."
+        writer.write_at(0, boot_code)
+        writer.write_at(bios_offset, core_img.read_bytes())
+        self._log("Wrote BIOS boot code (boot.img/core.img).")
+        return True, "BIOS GRUB installed."
 
-        # Copy BIOS GRUB modules
-        mod_src = os.path.join(self.ASSETS_DIR, "i386-pc")
-        if os.path.isdir(mod_src):
-            mod_dst = os.path.join(efi_root, "grub", "i386-pc")
-            if os.path.exists(mod_dst):
-                shutil.rmtree(mod_dst)
-            shutil.copytree(mod_src, mod_dst)
-            self._log("Copied BIOS GRUB modules.")
+    # -- config ----------------------------------------------------------------------
 
-        # BIOS MBR boot code
-        boot_img = os.path.join(self.ASSETS_DIR, "boot.img")
-        if os.path.isfile(boot_img):
-            self._log("BIOS MBR boot code is available for MBR writing.")
-
-    def _install_from_iso(self):
-        """
-        Fallback: Use the EFI boot files from the installed system itself.
-        Many distros include grubx64.efi in /usr/lib/grub/ or the ISO's EFI dir.
-        """
-        self._log("Setting up boot from installed system files...")
-
-        efi_root = os.path.join(self.efi_mount, os.sep)
-        efi_boot_dir = os.path.join(efi_root, "EFI", "Boot")
-        os.makedirs(efi_boot_dir, exist_ok=True)
-
-        # Look for GRUB EFI binary in the installed root filesystem
-        root_dir = os.path.join(self.root_mount, os.sep) if self.root_mount else ""
-
-        grub_search_paths = [
-            os.path.join(root_dir, "usr", "lib", "grub", "x86_64-efi", "grubx64.efi"),
-            os.path.join(root_dir, "usr", "lib", "grub", "grubx64.efi"),
-        ] if root_dir else []
-
-        # Also check the ISO extraction for EFI files
-        for path in grub_search_paths:
-            if os.path.isfile(path):
-                shutil.copy2(path, os.path.join(efi_boot_dir, "BOOTX64.EFI"))
-                self._log(f"Found and copied GRUB EFI from: {path}")
-                return
-
-        # If still no GRUB binary, create a Shim + GRUB chain
-        # Check for shim (used by Ubuntu, Fedora for Secure Boot)
-        shim_paths = [
-            os.path.join(root_dir, "usr", "lib", "shim", "shimx64.efi"),
-            os.path.join(root_dir, "usr", "lib", "shim", "shim.efi.signed"),
-        ] if root_dir else []
-
-        for path in shim_paths:
-            if os.path.isfile(path):
-                shutil.copy2(path, os.path.join(efi_boot_dir, "BOOTX64.EFI"))
-                # Copy the corresponding GRUB
-                grubx64 = path.replace("shimx64.efi", "grubx64.efi").replace("shim.efi.signed", "grubx64.efi")
-                if os.path.isfile(grubx64):
-                    shutil.copy2(grubx64, os.path.join(efi_boot_dir, "grubx64.efi"))
-                self._log("Copied shim + GRUB for Secure Boot support.")
-                return
-
-        self._log("Note: GRUB EFI binary not found in assets or installed system.")
-        self._log("The system may need GRUB installed from within Linux on first boot.")
-        self._log("The firstboot.sh script will attempt to run grub-install.")
-
-    def _write_grub_cfg(self):
-        """Generate and write grub.cfg for the installed system."""
-        efi_root = os.path.join(self.efi_mount, os.sep)
-        grub_dir = os.path.join(efi_root, "grub")
-        os.makedirs(grub_dir, exist_ok=True)
-
-        cfg_content = self._generate_installed_grub_cfg()
-
-        cfg_path = os.path.join(grub_dir, "grub.cfg")
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            f.write(cfg_content)
-
-        self._log(f"Written grub.cfg to EFI partition.")
-
-        # Also write to /boot/grub/ on root partition
-        if self.root_mount:
-            root_grub_dir = os.path.join(self.root_mount, "boot", "grub")
-            os.makedirs(root_grub_dir, exist_ok=True)
-            try:
-                shutil.copy2(cfg_path, os.path.join(root_grub_dir, "grub.cfg"))
-            except OSError:
-                pass
-
-    def _generate_installed_grub_cfg(self) -> str:
-        """
-        Generate grub.cfg for an INSTALLED system (not loopback ISO boot).
-
-        This boots the kernel and initrd directly from the root partition,
-        which is how a real Linux installation works.
-        """
-        return """\
-# =============================================================
-# GRUB Configuration - Linux USB Installer
-# Boots the installed Linux system from this disk
-# =============================================================
+    def generate_grub_cfg(self, root_uuid: str) -> str:
+        return f"""# GRUB configuration - generated by Linux OS Installer
 set timeout=10
 set default=0
 set gfxpayload=keep
@@ -232,63 +217,84 @@ insmod part_gpt
 insmod part_msdos
 insmod ext2
 insmod fat
-insmod ntfs
 insmod normal
 insmod search
 insmod search_fs_uuid
-insmod search_fs_file
-insmod search_label
 insmod linux
 insmod chain
 insmod configfile
 
 terminal_output gfxterm
 
-# Try to load a nicer font if available
-if [ -f /grub/fonts/unicode.pf2 ] ; then
+if [ -f /grub/fonts/unicode.pf2 ]; then
     loadfont /grub/fonts/unicode.pf2
-elif [ -f /boot/grub/fonts/unicode.pf2 ] ; then
-    loadfont /boot/grub/fonts/unicode.pf2
 fi
 
-# Search for the root partition by label
-search --set=root --part-label LINUXROOT --no-floppy
+search --set=root --fs-uuid {root_uuid} --no-floppy
 
-# =============================================================
-# Linux - Boot installed system
-# =============================================================
-menuentry "Linux (Installed)" {
-    linux /boot/vmlinuz root=PARTLABEL=LINUXROOT ro quiet splash
+menuentry "Linux (Installed)" {{
+    linux /boot/vmlinuz root=UUID={root_uuid} ro quiet splash
     initrd /boot/initrd.img
-}
+}}
 
-menuentry "Linux (Recovery Mode)" {
-    linux /boot/vmlinuz root=PARTLABEL=LINUXROOT ro single
+menuentry "Linux (Recovery Mode)" {{
+    linux /boot/vmlinuz root=UUID={root_uuid} ro single
     initrd /boot/initrd.img
-}
+}}
 
-menuentry "Linux (Safe Graphics)" {
-    linux /boot/vmlinuz root=PARTLABEL=LINUXROOT ro nomodeset quiet splash
+menuentry "Linux (Safe Graphics)" {{
+    linux /boot/vmlinuz root=UUID={root_uuid} ro nomodeset quiet splash
     initrd /boot/initrd.img
-}
+}}
 
-# =============================================================
-# UEFI Firmware Settings
-# =============================================================
-if [ "${grub_platform}" = "efi" ]; then
-    menuentry "UEFI Firmware Settings" {
+if [ "${{grub_platform}}" = "efi" ]; then
+    menuentry "UEFI Firmware Settings" {{
         fwsetup
-    }
+    }}
 fi
 
-# =============================================================
-# Reboot / Halt
-# =============================================================
-menuentry "Reboot" {
+menuentry "Reboot" {{
     reboot
-}
+}}
 
-menuentry "Power Off" {
+menuentry "Power Off" {{
     halt
-}
+}}
 """
+
+    def write_grub_cfg(self, grub_dir, root_uuid: str) -> Path:
+        directory = Path(grub_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        cfg_path = directory / "grub.cfg"
+        cfg_path.write_text(self.generate_grub_cfg(root_uuid), encoding="utf-8")
+        return cfg_path
+
+    # -- orchestration -----------------------------------------------------------------
+
+    def install(
+        self,
+        staging_dir: str,
+        efi_mount: str,
+        root_uuid: str,
+        disk_writer=None,
+        bios_offset: int = 512,
+    ) -> tuple[bool, str]:
+        if self.boot_mode in ("uefi", "hybrid"):
+            ok, msg = self.install_uefi(staging_dir, efi_mount)
+            if not ok:
+                return False, msg
+        if self.boot_mode in ("bios", "hybrid"):
+            ok, msg = self.install_bios(disk_writer, bios_offset=bios_offset)
+            if not ok:
+                if self.boot_mode == "bios":
+                    return False, msg
+                self._log(f"Warning: BIOS boot not installed ({msg}) UEFI boot remains available.")
+        if self.boot_mode not in ("uefi", "bios", "hybrid"):
+            return False, f"Unknown boot mode {self.boot_mode!r}."
+
+        cfg_target = Path(efi_mount) / "grub" if efi_mount else None
+        if cfg_target is not None:
+            self.write_grub_cfg(cfg_target, root_uuid)
+            self._log("Written grub.cfg to the boot partition.")
+        self.write_grub_cfg(Path(staging_dir) / "boot" / "grub", root_uuid)
+        return True, "GRUB installed."

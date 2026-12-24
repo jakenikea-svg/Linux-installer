@@ -1,28 +1,37 @@
 """
-Filesystem Extraction & OS Installation Module
+Filesystem assembly & OS installation.
 
-Extracts the full Linux OS from an ISO and installs it to the target disk:
-  - Extracts squashfs root filesystem using 7z
-  - Copies kernel, initrd, and all OS files
-  - Creates /etc/fstab for the installed system
-  - Sets up hostname, network, locale
-  - Configures initramfs for proper boot
-  - Handles both casper-based (Ubuntu) and anaconda-based (Fedora) ISOs
+Pipeline (see install_engine):
+  1. Extract the ISO to a private temp dir (7-Zip).
+  2. Extract its squashfs root filesystem into a *staging* directory,
+     where POSIX semantics (symlinks, modes) are preserved.
+  3. Copy the paired kernel/initrd into ``<staging>/boot``.
+  4. Generate config (fstab with real UUIDs, hostname, timezone, user...).
+  5. Build an ext4 image of the staging tree (mkfs.ext4, native or WSL2)
+     that the engine writes raw to the root partition.
+
+Unsupported ISO layouts (no squashfs rootfs) fail explicitly instead of
+copying live-media contents and calling it an install.
 """
 
 import os
-import sys
-import subprocess
+import shlex
 import shutil
-import time
-from typing import Optional, Callable, Tuple, List
-from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import uuid as uuid_module
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from . import tools
+from .validation import validate_settings
 
 
 @dataclass
 class InstallConfig:
     """Configuration for the OS installation."""
+
     hostname: str = "linux"
     username: str = "user"
     full_name: str = "Linux User"
@@ -33,564 +42,473 @@ class InstallConfig:
     swap_size_mb: int = 2048
     efi_size_mb: int = 512
 
+    def validate(self) -> dict:
+        """Validate and normalize the user-editable fields."""
+        values = validate_settings(
+            self.hostname, self.username, self.password, timezone=self.timezone,
+        )
+        self.hostname = values["hostname"]
+        self.username = values["username"]
+        self.password = values["password"]
+        self.timezone = values["timezone"]
+        if self.swap_size_mb < 0:
+            raise ValueError("swap_size_mb must not be negative.")
+        if self.efi_size_mb < 100:
+            raise ValueError("efi_size_mb must be at least 100.")
+        return values
+
+
+_KERNEL_NAMES = {"vmlinuz", "vmlinuz.efi", "vmlinuz-linux", "linux"}
+_INITRD_NAMES = {"initrd", "initrd.img", "initramfs-linux.img", "initrd.gz"}
+_SQUASHFS_NAMES = ["filesystem.squashfs", "livefilesystem.squashfs",
+                   "rootfs.squashfs", "system.squashfs"]
+
+
+def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, label: str) -> str:
+    """Shell script (run inside WSL) that copies the staging tree to
+    WSL-native storage, builds the ext4 image there, and copies it back.
+
+    Feeding ``mkfs.ext4 -d`` a tree on the /mnt/c 9p share is slow and can
+    mangle symlinks; on native ext4 (the WSL home VHD) both are faithful.
+    """
+    return (
+        "set -e; "
+        "work=\"$HOME/.cache/linux-os-installer\"; "
+        "rm -rf \"$work/stage\" \"$work/root.img\"; "
+        "mkdir -p \"$work\"; "
+        f"cp -a {shlex.quote(staging_wsl)} \"$work/stage\"; "
+        f"mkfs.ext4 -q -U {shlex.quote(uuid)} -L {shlex.quote(label[:16])} "
+        f"-d \"$work/stage\" \"$work/root.img\" {int(blocks)}; "
+        f"cp -a \"$work/root.img\" {shlex.quote(image_wsl)}"
+    )
+
+
+def dir_size(path: str) -> int:
+    total = 0
+    for dirpath, _dirs, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                continue
+    return total
+
 
 class FilesystemInstaller:
-    """
-    Extracts a Linux OS from its ISO and installs it onto the target disk.
+    """Assembles an installed root filesystem in a staging directory."""
 
-    This is the core module that makes this tool work like a real OS installer
-    rather than just creating a bootable USB. It:
-
-    1. Extracts the compressed root filesystem from the ISO
-    2. Copies all OS files to the root partition on the target disk
-    3. Sets up the kernel and initrd for direct boot (not loopback)
-    4. Generates /etc/fstab, hostname, network config, etc.
-    5. Configures the initramfs to boot from the actual disk partition
-    """
-
-    def __init__(self, callback: Optional[Callable] = None):
+    def __init__(
+        self,
+        callback: Callable | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ):
         self.callback = callback or (lambda x: None)
-        self._7z_path: Optional[str] = None
+        self.cancelled = cancelled or (lambda: False)
 
     def _log(self, msg: str):
         self.callback(msg)
 
-    def _find_7z(self) -> Optional[str]:
-        """Find 7z executable."""
-        if self._7z_path:
-            return self._7z_path
-        if sys.platform == "win32":
-            candidates = [
-                "7z", "7z.exe",
-                r"C:\Program Files\7-Zip\7z.exe",
-                r"C:\Program Files (x86)\7-Zip\7z.exe",
-            ]
-        else:
-            candidates = ["7z", "7za"]
-        for c in candidates:
-            try:
-                r = subprocess.run([c, "--help"], capture_output=True, timeout=5)
-                if r.returncode == 0:
-                    self._7z_path = c
-                    return c
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                continue
-        return None
+    def _check_cancelled(self) -> bool:
+        return bool(self.cancelled())
 
-    def extract_os_to_disk(
-        self,
-        iso_path: str,
-        root_mount: str,
-        efi_mount: str,
-        config: InstallConfig,
-        progress_callback: Optional[Callable[[int, int], None]] = None,
-    ) -> Tuple[bool, str]:
-        """
-        Extract the full OS from the ISO and install it to the target disk.
+    @staticmethod
+    def dir_size(path: str) -> int:
+        return dir_size(path)
 
-        Args:
-            iso_path: Path to the Linux ISO
-            root_mount: Drive letter of the root partition (e.g. "E:")
-            efi_mount: Drive letter of the EFI partition (e.g. "S:")
-            config: Installation configuration
-            progress_callback: (bytes_copied, total_bytes)
+    # -- distro / artifact detection ------------------------------------------
 
-        Returns:
-            (success, message)
-        """
-        seven_zip = self._find_7z()
-        if not seven_zip:
-            return False, ("7-Zip is required but not found. Please install 7-Zip from https://7-zip.org\n"
-                           "After installing, restart this application.")
-
-        root_dir = os.path.join(root_mount, os.sep)
-        efi_dir = os.path.join(efi_mount, os.sep)
-
-        self._log("Extracting Linux OS from ISO...")
-
-        # Step 1: Create temp extraction directory
-        temp_dir = os.path.join(os.environ.get("TEMP", "/tmp"), "linuxinst_extract")
-        if os.path.isdir(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        os.makedirs(temp_dir, exist_ok=True)
-
-        # Step 2: Extract the entire ISO to temp directory
-        self._log("Extracting ISO contents (this may take a few minutes)...")
-        try:
-            result = subprocess.run(
-                [seven_zip, "x", iso_path, f"-o{temp_dir}", "-y", "-aoa"],
-                capture_output=True, text=True, timeout=600,
-            )
-            if result.returncode != 0:
-                # Try alternate extraction
-                result = subprocess.run(
-                    [seven_zip, "x", iso_path, f"-o{temp_dir}", "-y"],
-                    capture_output=True, text=True, timeout=600,
-                )
-        except subprocess.TimeoutExpired:
-            return False, "ISO extraction timed out. The ISO may be too large or corrupted."
-
-        # Step 3: Detect the distro type and extract root filesystem
-        self._log("Detecting distribution type...")
-        distro_type = self._detect_distro_type(temp_dir)
-        self._log(f"Detected distro type: {distro_type}")
-
-        # Step 4: Extract root filesystem
-        success, msg = self._extract_rootfs(temp_dir, root_dir, distro_type, seven_zip, progress_callback)
-        if not success:
-            return False, msg
-
-        # Step 5: Copy kernel and initrd to boot
-        self._log("Setting up kernel and initrd...")
-        self._setup_kernel(temp_dir, root_dir, efi_dir, distro_type)
-
-        # Step 6: Generate system configuration
-        self._log("Configuring installed system...")
-        self._generate_system_config(root_dir, efi_mount, config, distro_type)
-
-        # Step 7: Post-install setup
-        self._log("Running post-install configuration...")
-        self._post_install(root_dir, efi_dir, config, distro_type)
-
-        # Step 8: Clean up temp
-        self._log("Cleaning up temporary files...")
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-        self._log("OS files installed successfully!")
-        return True, "OS installed to disk."
-
-    def _detect_distro_type(self, iso_root: str) -> str:
-        """Detect the distribution type from extracted ISO contents."""
-        # Casper-based (Ubuntu, Mint, Pop!_OS, etc.)
+    def detect_distro_type(self, iso_root: str) -> str:
         if os.path.isdir(os.path.join(iso_root, "casper")):
             return "casper"
-
-        # Live-based (Debian Live, Kali, etc.)
         if os.path.isdir(os.path.join(iso_root, "live")):
             return "live"
-
-        # Anaconda-based (Fedora, CentOS, Rocky, Alma)
-        if os.path.isdir(os.path.join(iso_root, "isolinux")) and \
-           os.path.isfile(os.path.join(iso_root, "isolinux", "vmlinuz")):
+        if os.path.isfile(os.path.join(iso_root, "isolinux", "vmlinuz")):
             return "anaconda"
-
-        # Archiso (Arch, Manjaro)
         if os.path.isdir(os.path.join(iso_root, "arch")):
             return "archiso"
-
-        # openSUSE
         if os.path.isdir(os.path.join(iso_root, "boot", "x86_64", "loader")):
             return "suse"
-
-        # Generic
         return "generic"
 
-    def _extract_rootfs(
-        self,
-        iso_root: str,
-        root_dir: str,
-        distro_type: str,
-        seven_zip: str,
-        progress_callback,
-    ) -> Tuple[bool, str]:
-        """
-        Extract the root filesystem from the ISO to the target root partition.
+    _detect_distro_type = detect_distro_type
 
-        For casper/live distros, the rootfs is in a squashfs file.
-        For others, we copy the ISO contents directly.
-        """
-        squashfs_path = self._find_squashfs(iso_root, distro_type)
+    def find_squashfs(self, iso_root: str, distro_type: str) -> str | None:
+        """Find the squashfs rootfs; distro-specific directories win over
+        a stray squashfs sitting in the ISO root."""
+        by_type = {
+            "casper": [os.path.join(iso_root, "casper"), os.path.join(iso_root, "live")],
+            "live": [os.path.join(iso_root, "live"), os.path.join(iso_root, "casper")],
+            "archiso": [os.path.join(iso_root, "arch", "x86_64"), os.path.join(iso_root, "arch")],
+        }
+        names = list(_SQUASHFS_NAMES)
+        if distro_type == "archiso":
+            names += ["airootfs.squashfs", "root-image.squashfs"]
 
-        if squashfs_path:
-            self._log(f"Found compressed rootfs: {os.path.basename(squashfs_path)}")
-            self._log("Extracting root filesystem (this will take several minutes)...")
-
-            try:
-                # Use 7z to extract squashfs
-                result = subprocess.run(
-                    [seven_zip, "x", squashfs_path, f"-o{root_dir}", "-y", "-aoa"],
-                    capture_output=True, text=True, timeout=1800,  # 30 min timeout
-                )
-                if result.returncode != 0:
-                    # Try with -snl flag for symlinks
-                    result = subprocess.run(
-                        [seven_zip, "x", squashfs_path, f"-o{root_dir}", "-y"],
-                        capture_output=True, text=True, timeout=1800,
-                    )
-
-                if result.returncode == 0:
-                    self._log("Root filesystem extracted successfully.")
-                    return True, "Root filesystem extracted."
-                else:
-                    self._log(f"SquashFS extraction error: {result.stderr[:200]}")
-                    self._log("Falling back to direct copy method...")
-                    return self._fallback_copy(iso_root, root_dir, distro_type, progress_callback)
-
-            except subprocess.TimeoutExpired:
-                return False, "Root filesystem extraction timed out."
-
-        else:
-            # No squashfs found - use fallback
-            self._log("No compressed rootfs found. Using direct copy method...")
-            return self._fallback_copy(iso_root, root_dir, distro_type, progress_callback)
-
-    def _find_squashfs(self, iso_root: str, distro_type: str) -> Optional[str]:
-        """Find the squashfs root filesystem in the extracted ISO."""
-        search_dirs = [iso_root]
-
-        # Common locations for squashfs files
-        squashfs_names = [
-            "filesystem.squashfs",
-            "livefilesystem.squashfs",
-            "rootfs.squashfs",
-            "system.squashfs",
-        ]
-
-        # Casper location
-        if distro_type == "casper":
-            search_dirs.append(os.path.join(iso_root, "casper"))
-            search_dirs.append(os.path.join(iso_root, "live"))
-        elif distro_type == "live":
-            search_dirs.append(os.path.join(iso_root, "live"))
-        elif distro_type == "archiso":
-            search_dirs.append(os.path.join(iso_root, "arch", "x86_64"))
-            squashfs_names.extend(["airootfs.squashfs", "root-image.squashfs"])
-
-        for search_dir in search_dirs:
-            if not os.path.isdir(search_dir):
+        for directory in by_type.get(distro_type, []) + [iso_root]:
+            if not os.path.isdir(directory):
                 continue
-            for name in squashfs_names:
-                path = os.path.join(search_dir, name)
-                if os.path.isfile(path):
-                    return path
-            # Also search for any .squashfs file
-            for f in os.listdir(search_dir):
-                if f.endswith(".squashfs"):
-                    return os.path.join(search_dir, f)
-
+            for name in names:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate):
+                    return candidate
+            for entry in sorted(os.listdir(directory)):
+                if entry.endswith(".squashfs"):
+                    return os.path.join(directory, entry)
         return None
 
-    def _fallback_copy(
-        self,
-        iso_root: str,
-        root_dir: str,
-        distro_type: str,
-        progress_callback,
-    ) -> Tuple[bool, str]:
+    _find_squashfs = find_squashfs
+
+    def find_kernel_initrd(self, search_root: str) -> tuple[str | None, str | None]:
+        """Locate a kernel/initrd pair by exact filename.
+
+        Prefers a pair living in the same directory (paired versions);
+        deterministic order (sorted walk).
         """
-        Fallback: copy ISO contents directly to root partition.
-        This creates a live installation rather than a full OS install,
-        but it's better than failing.
-        """
-        self._log("Copying ISO contents to target disk...")
-
-        try:
-            total_size = 0
-            for dirpath, dirnames, filenames in os.walk(iso_root):
-                for f in filenames:
-                    total_size += os.path.getsize(os.path.join(dirpath, f))
-
-            copied = 0
-            chunk_size = 1024 * 1024  # 1MB
-
-            for dirpath, dirnames, filenames in os.walk(iso_root):
-                # Calculate relative path
-                rel_path = os.path.relpath(dirpath, iso_root)
-                dest_dir = os.path.join(root_dir, rel_path) if rel_path != "." else root_dir
-                os.makedirs(dest_dir, exist_ok=True)
-
-                for filename in filenames:
-                    src_file = os.path.join(dirpath, filename)
-                    dst_file = os.path.join(dest_dir, filename)
-
-                    try:
-                        # Use copy with chunking for large files + progress
-                        file_size = os.path.getsize(src_file)
-                        if file_size > 50 * 1024 * 1024:  # > 50MB, copy with progress
-                            with open(src_file, "rb") as sf, open(dst_file, "wb") as df:
-                                while True:
-                                    chunk = sf.read(chunk_size)
-                                    if not chunk:
-                                        break
-                                    df.write(chunk)
-                                    copied += len(chunk)
-                                    if progress_callback:
-                                        progress_callback(copied, total_size)
-                        else:
-                            shutil.copy2(src_file, dst_file)
-                            copied += file_size
-                            if progress_callback:
-                                progress_callback(copied, total_size)
-                    except (PermissionError, OSError) as e:
-                        self._log(f"Skipped: {filename} ({e})")
-                        continue
-
-            return True, f"Copied ISO contents ({copied / (1024**3):.1f} GB)"
-
-        except Exception as e:
-            return False, f"Copy failed: {e}"
-
-    def _setup_kernel(self, iso_root: str, root_dir: str, efi_dir: str, distro_type: str):
-        """Copy kernel and initrd to the correct locations for GRUB to boot."""
-        vmlinuz_src = None
-        initrd_src = None
-
-        # Find kernel and initrd based on distro type
-        if distro_type == "casper":
-            vmlinuz_src = os.path.join(iso_root, "casper", "vmlinuz")
-            initrd_src = os.path.join(iso_root, "casper", "initrd")
-            # Also try with .efi extension
-            if not os.path.isfile(vmlinuz_src):
-                vmlinuz_src = os.path.join(iso_root, "casper", "vmlinuz.efi")
-
-        elif distro_type == "live":
-            vmlinuz_src = os.path.join(iso_root, "live", "vmlinuz")
-            initrd_src = os.path.join(iso_root, "live", "initrd.img")
-
-        elif distro_type == "anaconda":
-            vmlinuz_src = os.path.join(iso_root, "isolinux", "vmlinuz")
-            initrd_src = os.path.join(iso_root, "isolinux", "initrd.img")
-
-        elif distro_type == "archiso":
-            vmlinuz_src = os.path.join(iso_root, "arch", "boot", "x86_64", "vmlinuz-linux")
-            initrd_src = os.path.join(iso_root, "arch", "boot", "x86_64", "initramfs-linux.img")
-
-        elif distro_type == "suse":
-            vmlinuz_src = os.path.join(iso_root, "boot", "x86_64", "loader", "linux")
-            initrd_src = os.path.join(iso_root, "boot", "x86_64", "loader", "initrd")
-
-        # Search broadly if not found yet
-        if not os.path.isfile(vmlinuz_src or ""):
-            vmlinuz_src, initrd_src = self._find_kernel_initrd(iso_root)
-
-        # Copy to /boot on the root partition
-        boot_dir = os.path.join(root_dir, "boot")
-        os.makedirs(boot_dir, exist_ok=True)
-
-        if vmlinuz_src and os.path.isfile(vmlinuz_src):
-            shutil.copy2(vmlinuz_src, os.path.join(boot_dir, "vmlinuz"))
-            self._log(f"Copied kernel to /boot/vmlinuz")
-            # Also copy to EFI for direct UEFI boot
-            efi_boot_dir = os.path.join(efi_dir, "EFI", "Linux")
-            os.makedirs(efi_boot_dir, exist_ok=True)
-            shutil.copy2(vmlinuz_src, os.path.join(efi_boot_dir, "vmlinuz"))
-        else:
-            self._log("Warning: Could not find kernel in ISO.")
-
-        if initrd_src and os.path.isfile(initrd_src):
-            shutil.copy2(initrd_src, os.path.join(boot_dir, "initrd.img"))
-            self._log(f"Copied initrd to /boot/initrd.img")
-            efi_boot_dir = os.path.join(efi_dir, "EFI", "Linux")
-            os.makedirs(efi_boot_dir, exist_ok=True)
-            shutil.copy2(initrd_src, os.path.join(efi_boot_dir, "initrd.img"))
-        else:
-            self._log("Warning: Could not find initrd in ISO.")
-
-    def _find_kernel_initrd(self, search_root: str) -> Tuple[Optional[str], Optional[str]]:
-        """Search broadly for kernel and initrd files."""
-        vmlinuz = None
-        initrd = None
-
-        vmlinuz_names = ["vmlinuz", "vmlinuz.efi", "vmlinuz-linux", "linux"]
-        initrd_names = ["initrd", "initrd.img", "initramfs-linux.img",
-                        "initrd.gz", "initrd.img", "initrd-latest"]
-
+        kernels, initrds = [], []
         for dirpath, dirnames, filenames in os.walk(search_root):
-            for f in filenames:
-                f_lower = f.lower()
-                if vmlinuz is None and any(n in f_lower for n in vmlinuz_names):
-                    vmlinuz = os.path.join(dirpath, f)
-                if initrd is None and any(n in f_lower for n in initrd_names):
-                    initrd = os.path.join(dirpath, f)
-                if vmlinuz and initrd:
-                    return vmlinuz, initrd
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                if name in _KERNEL_NAMES:
+                    kernels.append(path)
+                elif name in _INITRD_NAMES:
+                    initrds.append(path)
+        if not kernels or not initrds:
+            return (kernels[0] if kernels else None, initrds[0] if initrds else None)
+        initrd_by_dir = {os.path.dirname(p): p for p in initrds}
+        for kernel in kernels:
+            partner = initrd_by_dir.get(os.path.dirname(kernel))
+            if partner:
+                return kernel, partner
+        return kernels[0], initrds[0]
 
-        return vmlinuz, initrd
+    _find_kernel_initrd = find_kernel_initrd
 
-    def _generate_system_config(
-        self,
-        root_dir: str,
-        efi_mount: str,
-        config: InstallConfig,
-        distro_type: str,
-    ):
-        """Generate /etc/fstab, hostname, and other system configuration files."""
+    # -- assembly ----------------------------------------------------------------
 
-        # --- /etc/fstab ---
-        fstab_path = os.path.join(root_dir, "etc", "fstab")
-        os.makedirs(os.path.dirname(fstab_path), exist_ok=True)
-
-        fstab_content = f"""# /etc/fstab - Created by Linux USB Installer
-# <file system>  <mount point>  <type>  <options>  <dump>  <pass>
-
-# Root partition
-PARTLABEL=LINUXROOT  /  auto  defaults,errors=remount-ro  0  1
-
-# EFI System Partition
-PARTLABEL=EFI  /boot/efi  vfat  umask=0077  0  2
-
-# Swap
-PARTUUID=swap  none  swap  sw  0  0
-
-# Temp
-tmpfs  /tmp  tmpfs  defaults,nosuid,nodev  0  0
-"""
-        with open(fstab_path, "w") as f:
-            f.write(fstab_content)
-        self._log("Generated /etc/fstab")
-
-        # --- /etc/hostname ---
-        hostname_path = os.path.join(root_dir, "etc", "hostname")
-        with open(hostname_path, "w") as f:
-            f.write(f"{config.hostname}\n")
-        self._log(f"Set hostname to '{config.hostname}'")
-
-        # --- /etc/hosts ---
-        hosts_path = os.path.join(root_dir, "etc", "hosts")
-        with open(hosts_path, "w") as f:
-            f.write(f"127.0.0.1\tlocalhost\n")
-            f.write(f"127.0.1.1\t{config.hostname}\n")
-            f.write(f"\n::1\t\tlocalhost ip6-localhost ip6-loopback\n")
-
-        # --- /etc/default/locale (for Debian/Ubuntu) ---
-        locale_dir = os.path.join(root_dir, "etc", "default")
-        os.makedirs(locale_dir, exist_ok=True)
-        with open(os.path.join(locale_dir, "locale"), "w") as f:
-            f.write(f"LANG={config.locale}\n")
-
-        # --- Network configuration ---
-        self._setup_network(root_dir, config)
-
-        # --- Create user (flag for first boot) ---
-        self._setup_user(root_dir, config)
-
-    def _setup_network(self, root_dir: str, config: InstallConfig):
-        """Set up basic networking configuration."""
-        # NetworkManager config (Ubuntu/Fedora)
-        nm_dir = os.path.join(root_dir, "etc", "NetworkManager", "system-connections")
-        os.makedirs(nm_dir, exist_ok=True)
-
-        # Create a default WiFi connection template (disabled, user fills in)
-        # Create wired auto-connect
-        wired_conn = f"""[connection]
-id=Wired Auto
-type=ethernet
-autoconnect=true
-
-[ipv4]
-method=auto
-
-[ipv6]
-method=auto
-"""
-        with open(os.path.join(nm_dir, "wired-auto.nmconnection"), "w") as f:
-            f.write(wired_conn)
-
-        # systemd-networkd fallback
-        network_dir = os.path.join(root_dir, "etc", "systemd", "network")
-        os.makedirs(network_dir, exist_ok=True)
-        with open(os.path.join(network_dir, "20-wired.network"), "w") as f:
-            f.write("[Match]\nName=en*\n\n[Network]\nDHCP=yes\n")
-
-        self._log("Network configuration created.")
-
-    def _setup_user(self, root_dir: str, config: InstallConfig):
-        """
-        Create a user setup script that runs on first boot.
-        Since we can't run useradd from Windows, we create a
-        systemd service that creates the user on first boot.
-        """
-        if not config.username:
-            return
-
-        # Create first-boot setup script
-        setup_script_dir = os.path.join(root_dir, "opt", "linux-installer")
-        os.makedirs(setup_script_dir, exist_ok=True)
-
-        setup_script = f"""#!/bin/bash
-# First-boot setup script - creates user and finalizes installation
-set -e
-
-# Create user if not exists
-if ! id -u {config.username} > /dev/null 2>&1; then
-    useradd -m -s /bin/bash -c "{config.full_name}" {config.username}
-    echo "{config.username}:{config.password or 'linux'}" | chpasswd
-    usermod -aG sudo,adm,cdrom,dip,plugdev {config.username} 2>/dev/null || true
-    usermod -aG wheel {config.username} 2>/dev/null || true
-fi
-
-# Update initramfs if possible
-update-initramfs -u 2>/dev/null || dracut --force 2>/dev/null || true
-
-# Rebuild GRUB config for the installed system
-grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
-
-# Disable this service
-systemctl disable linux-firstboot.service 2>/dev/null || true
-
-echo "First boot setup complete!"
-"""
-        setup_path = os.path.join(setup_script_dir, "firstboot.sh")
-        with open(setup_path, "w") as f:
-            f.write(setup_script)
-        os.chmod(setup_path, 0o755)
-
-        # Create systemd service
-        service_dir = os.path.join(root_dir, "etc", "systemd", "system")
-        os.makedirs(service_dir, exist_ok=True)
-
-        service = f"""[Unit]
-Description=Linux Installer First Boot Setup
-After=network.target
-
-[Service]
-Type=oneshot
-ExecStart=/opt/linux-installer/firstboot.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-"""
-        with open(os.path.join(service_dir, "linux-firstboot.service"), "w") as f:
-            f.write(service)
-
-        # Enable the service
-        wants_dir = os.path.join(root_dir, "etc", "systemd", "system", "multi-user.target.wants")
-        os.makedirs(wants_dir, exist_ok=True)
-        link_path = os.path.join(wants_dir, "linux-firstboot.service")
+    def _run_7z(self, seven_zip: str, artifact: str, out_dir: str) -> tuple[bool, str]:
         try:
-            os.symlink("/etc/systemd/system/linux-firstboot.service", link_path)
+            result = subprocess.run(
+                [seven_zip, "x", artifact, f"-o{out_dir}", "-y", "-aoa"],
+                capture_output=True, text=True, timeout=3600,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"7-Zip extraction timed out: {os.path.basename(artifact)}"
+        except OSError as exc:
+            return False, f"7-Zip failed to run: {exc}"
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            return False, f"7-Zip extraction failed for {os.path.basename(artifact)}: {detail}"
+        return True, ""
+
+    def assemble_rootfs(
+        self,
+        iso_path: str,
+        staging_dir: str,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> tuple[bool, str, str]:
+        """Extract ISO + squashfs into ``staging_dir`` (incl. /boot kernel).
+
+        Returns (ok, message, distro_type).
+        """
+        seven_zip = tools.find_7z()
+        if not seven_zip:
+            return False, "7-Zip is required but was not found. Install it from https://7-zip.org", "generic"
+        if self._check_cancelled():
+            return False, "Cancelled.", "generic"
+
+        os.makedirs(staging_dir, exist_ok=True)
+        iso_temp = tempfile.mkdtemp(prefix="linuxinst_iso_")
+        try:
+            self._log("Extracting ISO contents...")
+            ok, msg = self._run_7z(seven_zip, iso_path, iso_temp)
+            if not ok:
+                return False, msg, "generic"
+
+            distro_type = self.detect_distro_type(iso_temp)
+            self._log(f"Detected distro type: {distro_type}")
+
+            squashfs_path = self.find_squashfs(iso_temp, distro_type)
+            if not squashfs_path:
+                return False, (
+                    f"No squashfs root filesystem found (distro type: {distro_type}). "
+                    "Only squashfs-based live images (Ubuntu/Debian-live/Arch-style) "
+                    "are supported for direct installation."
+                ), distro_type
+
+            if self._check_cancelled():
+                return False, "Cancelled.", distro_type
+            self._log(f"Extracting root filesystem from {os.path.basename(squashfs_path)}...")
+            ok, msg = self._run_7z(seven_zip, squashfs_path, staging_dir)
+            if not ok:
+                return False, msg, distro_type
+            if progress_callback:
+                progress_callback(1, 1)
+
+            ok, msg = self.setup_kernel(iso_temp, staging_dir, distro_type)
+            if not ok:
+                return False, msg, distro_type
+            return True, "Root filesystem assembled.", distro_type
+        finally:
+            shutil.rmtree(iso_temp, ignore_errors=True)
+
+    def setup_kernel(self, iso_root: str, staging_dir: str, distro_type: str) -> tuple[bool, str]:
+        known = {
+            "casper": (("casper", "vmlinuz"), ("casper", "vmlinuz.efi"), ("casper", "initrd")),
+            "live": (("live", "vmlinuz"), ("live", "initrd.img")),
+            "anaconda": (("isolinux", "vmlinuz"), ("isolinux", "initrd.img")),
+            "archiso": (("arch", "boot", "x86_64", "vmlinuz-linux"), ("arch", "boot", "x86_64", "initramfs-linux.img")),
+            "suse": (("boot", "x86_64", "loader", "linux"), ("boot", "x86_64", "loader", "initrd")),
+        }
+        kernel_src = initrd_src = None
+        spec = known.get(distro_type)
+        if spec:
+            *kernel_candidates, initrd_rel = spec
+            for rel in kernel_candidates:
+                candidate = os.path.join(iso_root, *rel)
+                if os.path.isfile(candidate):
+                    kernel_src = candidate
+                    break
+            candidate = os.path.join(iso_root, *initrd_rel)
+            if os.path.isfile(candidate):
+                initrd_src = candidate
+        if not kernel_src or not initrd_src:
+            kernel_src, initrd_src = self.find_kernel_initrd(iso_root)
+
+        boot_dir = os.path.join(staging_dir, "boot")
+        os.makedirs(boot_dir, exist_ok=True)
+        if not kernel_src or not os.path.isfile(kernel_src):
+            return False, "Could not find a kernel (vmlinuz) in the ISO."
+        if not initrd_src or not os.path.isfile(initrd_src):
+            return False, "Could not find an initrd in the ISO."
+
+        shutil.copy2(kernel_src, os.path.join(boot_dir, "vmlinuz"))
+        shutil.copy2(initrd_src, os.path.join(boot_dir, "initrd.img"))
+        self._log("Installed kernel and initrd to /boot.")
+        return True, "Kernel installed."
+
+    # -- configuration -------------------------------------------------------------
+
+    def generate_system_config(
+        self,
+        staging_dir: str,
+        config: InstallConfig,
+        root_uuid: str,
+        efi_uuid: str | None = None,
+    ) -> None:
+        # Validate the UUID we are about to bake into fstab/GRUB.
+        root_uuid = str(uuid_module.UUID(str(root_uuid)))
+
+        etc = os.path.join(staging_dir, "etc")
+        os.makedirs(etc, exist_ok=True)
+
+        fstab_lines = [
+            "# /etc/fstab - generated by Linux OS Installer",
+            f"UUID={root_uuid} / ext4 defaults,errors=remount-ro 0 1",
+        ]
+        if efi_uuid:
+            fstab_lines.append(f"UUID={efi_uuid} /boot/efi vfat umask=0077,shortname=winnt 0 2")
+        if config.swap_size_mb > 0:
+            fstab_lines.append("/swapfile none swap sw 0 0")
+        fstab_lines.append("tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0")
+        fstab_lines.append("")
+        with open(os.path.join(etc, "fstab"), "w") as fh:
+            fh.write("\n".join(fstab_lines))
+
+        with open(os.path.join(etc, "hostname"), "w") as fh:
+            fh.write(f"{config.hostname}\n")
+        with open(os.path.join(etc, "hosts"), "w") as fh:
+            fh.write("127.0.0.1\tlocalhost\n")
+            fh.write(f"127.0.1.1\t{config.hostname}\n")
+            fh.write("\n::1\t\tlocalhost ip6-localhost ip6-loopback\n")
+
+        default_dir = os.path.join(etc, "default")
+        os.makedirs(default_dir, exist_ok=True)
+        with open(os.path.join(default_dir, "locale"), "w") as fh:
+            fh.write(f"LANG={config.locale}\n")
+
+        with open(os.path.join(etc, "vconsole.conf"), "w") as fh:
+            fh.write(f"KEYMAP={config.keyboard_layout}\n")
+        with open(os.path.join(default_dir, "keyboard"), "w") as fh:
+            fh.write(f"XKBLAYOUT={config.keyboard_layout}\n")
+
+        # Timezone: file for Debian-likes + symlink when zoneinfo exists.
+        with open(os.path.join(etc, "timezone"), "w") as fh:
+            fh.write(f"{config.timezone}\n")
+        zone_src = os.path.join(staging_dir, "usr", "share", "zoneinfo", *config.timezone.split("/"))
+        localtime = os.path.join(etc, "localtime")
+        if os.path.isfile(zone_src):
+            if os.path.lexists(localtime):
+                os.remove(localtime)
+            try:
+                os.symlink(f"/usr/share/zoneinfo/{config.timezone}", localtime)
+            except OSError:
+                pass
+
+        self._setup_network(staging_dir, config)
+        self._setup_user(staging_dir, config)
+
+        # resolv.conf: symlink to the systemd stub only when resolved is
+        # actually part of this system; otherwise a plain file.
+        resolv = os.path.join(etc, "resolv.conf")
+        has_resolved = os.path.exists(
+            os.path.join(staging_dir, "usr", "lib", "systemd", "systemd-resolved")
+        )
+        if has_resolved and not os.path.lexists(resolv):
+            try:
+                os.symlink("/run/systemd/resolve/stub-resolv.conf", resolv)
+            except OSError:
+                has_resolved = False
+        if not has_resolved and not os.path.exists(resolv):
+            with open(resolv, "w") as fh:
+                fh.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+
+        self._log("System configuration generated.")
+
+    def _setup_network(self, staging_dir: str, config: InstallConfig):
+        nm_dir = os.path.join(staging_dir, "etc", "NetworkManager", "system-connections")
+        os.makedirs(nm_dir, exist_ok=True)
+        conn_path = os.path.join(nm_dir, "wired-auto.nmconnection")
+        with open(conn_path, "w") as fh:
+            fh.write(
+                "[connection]\nid=Wired Auto\ntype=ethernet\nautoconnect=true\n\n"
+                "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n"
+            )
+        try:
+            os.chmod(conn_path, 0o600)  # NetworkManager ignores looser modes
         except OSError:
             pass
 
+        network_dir = os.path.join(staging_dir, "etc", "systemd", "network")
+        os.makedirs(network_dir, exist_ok=True)
+        with open(os.path.join(network_dir, "20-wired.network"), "w") as fh:
+            fh.write("[Match]\nName=en*\n\n[Network]\nDHCP=yes\n")
+
+    def _setup_user(self, staging_dir: str, config: InstallConfig):
+        """First-boot user creation. Every interpolated value is shell-quoted;
+        the script (which contains the password) deletes itself at the end."""
+        self.setup_user(staging_dir, config)
+
+    def setup_user(self, staging_dir: str, config: InstallConfig):
+        if not config.username:
+            return
+        script_dir = os.path.join(staging_dir, "opt", "linux-installer")
+        os.makedirs(script_dir, exist_ok=True)
+
+        user_q = shlex.quote(config.username)
+        name_q = shlex.quote(config.full_name or config.username)
+        pass_q = shlex.quote(config.password)
+        script = f"""#!/bin/bash
+# First-boot setup - created by Linux OS Installer. Self-deleting.
+set -e
+
+if ! id -u {user_q} > /dev/null 2>&1; then
+    useradd -m -s /bin/bash -c {name_q} -- {user_q}
+    printf '%s:%s\\n' {user_q} {pass_q} | chpasswd
+    usermod -aG sudo,adm,cdrom,dip,plugdev -- {user_q} 2>/dev/null || true
+    usermod -aG wheel -- {user_q} 2>/dev/null || true
+fi
+
+# Prepare the swapfile referenced from /etc/fstab
+if [ -f /swapfile ]; then
+    mkswap /swapfile > /dev/null 2>&1 || true
+fi
+
+# Update initramfs if the tools exist
+update-initramfs -u 2>/dev/null || dracut --force 2>/dev/null || true
+
+systemctl disable linux-firstboot.service 2>/dev/null || true
+rm -f -- /opt/linux-installer/firstboot.sh
+"""
+        setup_path = os.path.join(script_dir, "firstboot.sh")
+        with open(setup_path, "w") as fh:
+            fh.write(script)
+        try:
+            os.chmod(setup_path, 0o755)
+        except OSError:
+            pass
+
+        service_dir = os.path.join(staging_dir, "etc", "systemd", "system")
+        os.makedirs(service_dir, exist_ok=True)
+        with open(os.path.join(service_dir, "linux-firstboot.service"), "w") as fh:
+            fh.write(
+                "[Unit]\nDescription=Linux Installer First Boot Setup\nAfter=network.target\n\n"
+                "[Service]\nType=oneshot\nExecStart=/opt/linux-installer/firstboot.sh\nRemainAfterExit=yes\n\n"
+                "[Install]\nWantedBy=multi-user.target\n"
+            )
+        wants_dir = os.path.join(service_dir, "multi-user.target.wants")
+        os.makedirs(wants_dir, exist_ok=True)
+        link_path = os.path.join(wants_dir, "linux-firstboot.service")
+        if not os.path.lexists(link_path):
+            try:
+                os.symlink("/etc/systemd/system/linux-firstboot.service", link_path)
+            except OSError:
+                pass
+
         self._log(f"User '{config.username}' will be created on first boot.")
 
-    def _post_install(self, root_dir: str, efi_dir: str, config: InstallConfig, distro_type: str):
-        """Post-installation setup."""
-        # Ensure critical directories exist
-        critical_dirs = [
-            "dev", "proc", "sys", "run", "tmp",
-            "var/log", "var/cache", "var/lib",
-            "mnt", "media", "opt", "srv",
-            "boot/grub", "boot/efi",
-            "home", "root",
-            "etc/default", "etc/init.d",
-        ]
-        for d in critical_dirs:
-            os.makedirs(os.path.join(root_dir, d), exist_ok=True)
+    def create_swapfile(self, staging_dir: str, size_mb: int) -> str:
+        if size_mb <= 0:
+            raise ValueError("swapfile size must be positive.")
+        path = os.path.join(staging_dir, "swapfile")
+        with open(path, "wb") as fh:
+            fh.truncate(size_mb * 1024 * 1024)
+        return path
 
-        # Create resolv.conf
-        resolv_path = os.path.join(root_dir, "etc", "resolv.conf")
-        if not os.path.isfile(resolv_path):
-            with open(resolv_path, "w") as f:
-                f.write("nameserver 8.8.8.8\nnameserver 8.8.4.4\n")
+    # -- ext4 imaging ---------------------------------------------------------------
 
-        # Mark the installation
-        install_info_path = os.path.join(root_dir, "etc", "linux-installer.conf")
-        with open(install_info_path, "w") as f:
-            f.write(f"[install]\n")
-            f.write(f"method=linux-usb-installer\n")
-            f.write(f"distro_type={distro_type}\n")
-            f.write(f"hostname={config.hostname}\n")
+    def create_ext4_image(
+        self,
+        staging_dir: str,
+        image_path: str,
+        size_bytes: int,
+        label: str = "LINUXROOT",
+        uuid: str | None = None,
+    ) -> tuple[bool, str]:
+        """Build an ext4 image of the staging tree at its final UUID.
 
-        self._log("Post-install setup complete.")
+        Returns ``(True, uuid)`` on success, ``(False, error_message)`` on failure.
+        """
+        if size_bytes <= 0:
+            return False, "Image size must be positive."
+        root_uuid = str(uuid_module.UUID(uuid)) if uuid else str(uuid_module.uuid4())
+        blocks = max(16 * 100, size_bytes // 4096)
+        parent = os.path.dirname(os.path.abspath(image_path))
+        os.makedirs(parent, exist_ok=True)
+
+        mkfs_args = ["-q", "-U", root_uuid, "-L", label[:16], "-d", staging_dir,
+                     image_path, str(blocks)]
+
+        mkfs = tools.find_mkfs_ext4()
+        if mkfs:
+            cmd = [mkfs] + mkfs_args
+        elif sys.platform == "win32" and tools.wsl_available():
+            def _to_wsl(p):
+                try:
+                    return tools.win_path_to_wsl(p)
+                except ValueError:
+                    return str(p)  # already a WSL-native path
+
+            script = _wsl_mkfs_script(
+                _to_wsl(staging_dir), _to_wsl(image_path), blocks, root_uuid, label,
+            )
+            cmd = [tools.wsl_available(), "-e", "sh", "-lc", script]
+            self._log("Creating ext4 image via WSL2 (staging copied to WSL-native storage)...")
+        else:
+            return False, (
+                "mkfs.ext4 not found. Install e2fsprogs on Linux, or install "
+                "WSL2 with e2fsprogs on Windows (wsl --install, then: sudo apt install e2fsprogs)."
+            )
+
+        self._log("Creating ext4 root image (this can take a while)...")
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        except subprocess.TimeoutExpired:
+            return False, "mkfs.ext4 timed out."
+        except OSError as exc:
+            return False, f"Failed to run mkfs.ext4: {exc}"
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            return False, f"mkfs.ext4 failed: {detail}"
+        self._log(f"ext4 image created ({root_uuid}).")
+        return True, root_uuid

@@ -1,12 +1,41 @@
-name: Build Windows .exe
+name: CI + Build Windows .exe
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:  # Lets you trigger it manually
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download code
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install pytest ruff psutil ttkbootstrap
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Test
+        run: |
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a python -m pytest -q
+          else
+            python -m pytest -q
+          fi
+
   build:
+    needs: test
     runs-on: windows-latest
 
     steps:
@@ -18,16 +47,15 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Python packages
-        run: |
-          pip install pyinstaller ttkbootstrap psutil requests Pillow
+      - name: Install dependencies
+        run: pip install -r requirements-build.txt
 
       - name: Build .exe
-        run: |
-          pyinstaller --name LinuxOSInstaller --onefile --noconfirm --clean --collect-all ttkbootstrap --hidden-import requests --hidden-import PIL --hidden-import src.core.disk_manager --hidden-import src.core.grub_installer --hidden-import src.core.iso_handler --hidden-import src.core.install_engine --hidden-import src.core.filesystem --hidden-import src.gui.wizard main.py
+        run: python build.py --onefile
 
       - name: Upload .exe
         uses: actions/upload-artifact@v4
         with:
           name: LinuxOSInstaller-exe
           path: dist\LinuxOSInstaller.exe
+          retention-days: 30

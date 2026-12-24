@@ -272,8 +272,13 @@ class InstallEngine:
             free = shutil.disk_usage(tempfile.gettempdir()).free
         except OSError:
             free = None
-        if free is not None and free < iso_bytes:
-            return False, "Not enough free space in the temp directory for extraction."
+        # Peak temp usage overlaps: extracted ISO tree (~1x ISO) plus the
+        # unpacked staging rootfs (typically 2-3x ISO) at the same time.
+        if free is not None and free < iso_bytes * 5 // 2:
+            return False, (
+                "Not enough free space in the temp directory: extraction needs "
+                f"roughly 2.5x the ISO size ({iso_bytes * 5 // 2 / 2**30:.1f} GB) free."
+            )
 
         return True, "Validation passed."
 
@@ -328,7 +333,15 @@ class InstallEngine:
         return path
 
     def _image_size_bytes(self) -> int:
-        overhead_mb = self.install_config.efi_size_mb + 64
+        # Reserve whatever the non-root partitions take in this layout
+        # (BIOS boot is a fixed 512 MB in the diskpart script; Hybrid adds
+        # the 16 MB BIOS-boot partition), regardless of efi_size_mb.
+        if self.boot_mode == "bios":
+            overhead_mb = 512 + 64
+        elif self.boot_mode == "hybrid":
+            overhead_mb = self.install_config.efi_size_mb + 16 + 64
+        else:
+            overhead_mb = self.install_config.efi_size_mb + 64
         usable = self.target_disk.size_bytes - overhead_mb * 1024 * 1024
         # Round down to whole MiB.
         return max(0, (usable // (1024 * 1024)) * 1024 * 1024)

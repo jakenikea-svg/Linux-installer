@@ -205,3 +205,33 @@ def test_bios_mode_verification_does_not_require_efi_binary(tmp_path, monkeypatc
     ok, msg = engine.run()
     assert ok is True, msg
     assert phases[-1] is InstallPhase.COMPLETE
+
+
+def test_bios_image_size_reserves_boot_partition(tmp_path):
+    engine = InstallEngine(
+        iso_path="x.iso", target_disk=_disk(), boot_mode="bios",
+        install_config=InstallConfig(password="password123", efi_size_mb=100),
+    )
+    size = engine._image_size_bytes()
+    # BIOS layout has a fixed 512 MB boot partition + 64 MB slack, regardless
+    # of the (UEFI-only) efi_size_mb setting.
+    expected = (32 * 1024**3 - (512 + 64) * 1024**2) // (1024 * 1024) * (1024 * 1024)
+    assert size == expected
+
+
+def test_low_temp_space_rejected_before_partitioning(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    # ~200 MB free is plenty for the 101 MB ISO itself, but extraction needs
+    # the ISO tree plus the unpacked staging tree at the same time.
+    monkeypatch.setattr(
+        engine_module.shutil, "disk_usage",
+        lambda path: NS(total=10 * 1024**3, used=0, free=200 * 1024 * 1024),
+    )
+    calls = []
+    engine, _, _, _ = _make_engine(tmp_path, calls)
+    ok, msg = engine.run()
+    assert ok is False
+    assert "space" in msg.lower()
+    assert "partition" not in calls

@@ -211,9 +211,20 @@ def run_cli(args) -> int:
 
     # --- Settings ---
     try:
-        hostname = args.hostname or _prompt_validated("Hostname", validate_hostname, "linux")
-        username = args.username or _prompt_validated("Username", validate_username, "user")
-        timezone = args.timezone or _prompt_validated("Timezone", validate_timezone, "UTC")
+        # Flag-provided values are validated too — bypassing validation via
+        # flags (especially on --dry-run) must not be possible.
+        hostname = (
+            validate_hostname(args.hostname) if args.hostname
+            else _prompt_validated("Hostname", validate_hostname, "linux")
+        )
+        username = (
+            validate_username(args.username) if args.username
+            else _prompt_validated("Username", validate_username, "user")
+        )
+        timezone = (
+            validate_timezone(args.timezone) if args.timezone
+            else _prompt_validated("Timezone", validate_timezone, "UTC")
+        )
         password = _resolve_password(args)
         if password:
             password = validate_password(password)

@@ -95,26 +95,13 @@ class GrubInstaller:
     # -- locating binaries ------------------------------------------------------
 
     def locate_efi_bootloader(self, staging_dir: str) -> EfiBootloader | None:
-        assets_efi = self.assets_dir / "grubx64.efi"
-        assets_mods = self.assets_dir / "x86_64-efi"
-        if assets_efi.is_file():
-            return EfiBootloader(
-                boot_binary=assets_efi,
-                modules_dir=assets_mods if assets_mods.is_dir() else None,
-            )
-
         staging = Path(staging_dir)
         staged_mods = staging / "usr" / "lib" / "grub" / "x86_64-efi"
         modules = staged_mods if staged_mods.is_dir() else None
+        staged_grubs = sorted(staging.glob("boot/efi/EFI/*/grubx64.efi"))
 
-        # Extracted system: /boot/efi/EFI/<distro>/grubx64.efi
-        for candidate in sorted(staging.glob("boot/efi/EFI/*/grubx64.efi")):
-            return EfiBootloader(boot_binary=candidate, modules_dir=modules)
-        direct = staging / "usr" / "lib" / "grub" / "x86_64-efi" / "grubx64.efi"
-        if direct.is_file():
-            return EfiBootloader(boot_binary=direct, modules_dir=modules)
-
-        # Signed shim layouts (Ubuntu/Fedora Secure Boot).
+        # 1. Signed shim from the ISO itself — the only choice that boots
+        #    with Secure Boot enabled, so it outranks bundled assets.
         shim_patterns = [
             "usr/lib/shim/shimx64.efi.signed",
             "usr/lib/shim/shimx64.efi",
@@ -124,12 +111,32 @@ class GrubInstaller:
         for pattern in shim_patterns:
             for shim in sorted(staging.glob(pattern)):
                 grub = shim.parent / "grubx64.efi"
+                if not grub.is_file() and staged_grubs:
+                    grub = staged_grubs[0]
                 return EfiBootloader(
                     boot_binary=shim,
                     grub_binary=grub if grub.is_file() else None,
                     modules_dir=modules,
                     is_shim=True,
                 )
+
+        # 2. GRUB shipped in the extracted system's EFI partition.
+        for candidate in staged_grubs:
+            return EfiBootloader(boot_binary=candidate, modules_dir=modules)
+
+        # 3. Bundled assets.
+        assets_efi = self.assets_dir / "grubx64.efi"
+        assets_mods = self.assets_dir / "x86_64-efi"
+        if assets_efi.is_file():
+            return EfiBootloader(
+                boot_binary=assets_efi,
+                modules_dir=assets_mods if assets_mods.is_dir() else modules,
+            )
+
+        # 4. Monolithic binary in the extracted system.
+        direct = staging / "usr" / "lib" / "grub" / "x86_64-efi" / "grubx64.efi"
+        if direct.is_file():
+            return EfiBootloader(boot_binary=direct, modules_dir=modules)
         return None
 
     def bios_assets_available(self) -> bool:

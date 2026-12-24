@@ -188,9 +188,15 @@ def test_create_ext4_image_wsl_translation(monkeypatch, installer, tmp_path):
     assert ok is True
     cmd = seen["cmd"]
     assert cmd[0] == "wsl.exe"
-    assert cmd[1:3] == ["-e", "mkfs.ext4"]
-    assert ROOT_UUID in cmd
-    assert str(staging) in cmd  # already a WSL path: passed through
+    assert cmd[1:4] == ["-e", "sh", "-lc"]
+    script = cmd[4]
+    # Staging is copied to WSL-native storage before mkfs (the /mnt/c 9p
+    # share mangles symlinks and is slow), then the image is copied back.
+    assert "cp -a" in script
+    assert "mkfs.ext4" in script
+    assert ROOT_UUID in script
+    assert str(staging) in script  # already a WSL path: passed through
+    assert script.index("cp -a") < script.index("mkfs.ext4")
 
 
 def test_create_ext4_image_missing_tool_fails(monkeypatch, installer, tmp_path):

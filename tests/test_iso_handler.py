@@ -84,3 +84,24 @@ def test_filename_parsing_avoids_substring_traps():
     pop = parse_name("pop-os_22.04_amd64.iso")
     assert pop.distro_name == "Pop!_OS"
     assert pop.distro_version == "22.04"
+
+
+def test_filename_parsing_no_prefix_traps():
+    from src.core.iso_handler import ISOInfo
+
+    handler = ISOHandler()
+
+    def parse_name(filename):
+        info = ISOInfo(
+            filepath=filename, filename=filename, size_bytes=0,
+            distro_name="", distro_version="", arch="",
+            has_efi=False, has_bios=False, distro_type="generic", label="",
+        )
+        handler._parse_filename(filename, info)
+        return info
+
+    assert parse_name("archive-manager-backup.iso").distro_name == ""
+    assert parse_name("minty-fresh-theme.iso").distro_name == ""
+    assert parse_name("archlinux-2026.01.01-x86_64.iso").distro_name == "Arch Linux"
+    assert parse_name("linux-mint-21.3.iso").distro_name == "Linux Mint"
+    assert parse_name("voidlinux-2026-x86_64.iso").distro_name == "Void Linux"

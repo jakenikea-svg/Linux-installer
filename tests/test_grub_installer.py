@@ -113,3 +113,21 @@ def test_install_uefi_full_writes_cfg_to_esp_and_staging(tmp_path):
     assert ok is True, msg
     assert f"root=UUID={ROOT_UUID}" in (efi / "grub" / "grub.cfg").read_text()
     assert f"root=UUID={ROOT_UUID}" in (staging / "boot" / "grub" / "grub.cfg").read_text()
+
+
+def test_signed_shim_preferred_over_unsigned_assets(tmp_path):
+    assets = _assets(tmp_path)  # assets/grubx64.efi = b"GRUB-EFI" (unsigned)
+    staging = tmp_path / "stage"
+    shim_dir = staging / "usr" / "lib" / "shim"
+    shim_dir.mkdir(parents=True)
+    (shim_dir / "shimx64.efi.signed").write_bytes(b"SIGNED-SHIM")
+    ubuntu = staging / "boot" / "efi" / "EFI" / "ubuntu"
+    ubuntu.mkdir(parents=True)
+    (ubuntu / "grubx64.efi").write_bytes(b"STAGED-GRUB")
+    efi = tmp_path / "esp"
+    grub = GrubInstaller(boot_mode="uefi", assets_dir=str(assets))
+    ok, msg = grub.install_uefi(str(staging), str(efi))
+    assert ok is True, msg
+    # Secure Boot systems need the signed shim as the fallback binary.
+    assert (efi / "EFI" / "Boot" / "BOOTX64.EFI").read_bytes() == b"SIGNED-SHIM"
+    assert (efi / "EFI" / "Boot" / "grubx64.efi").read_bytes() == b"STAGED-GRUB"

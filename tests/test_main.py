@@ -107,3 +107,12 @@ def test_cli_missing_password_env(tmp_path, monkeypatch):
                     "--password-env", "INSTALLER_PW", "--assume-yes"])
     assert rc == 2
     assert FakeEngine.created == []
+
+
+def test_cli_validates_flag_hostname_even_on_dry_run(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1", "--dry-run",
+                    "--boot-mode", "uefi", "--hostname", "bad host", "--username", "alice",
+                    "--timezone", "UTC", "--password-env", "INSTALLER_PW", "--assume-yes"])
+    assert rc == 2
+    assert FakeEngine.created == []

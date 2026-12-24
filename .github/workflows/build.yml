@@ -27,7 +27,12 @@ jobs:
         run: ruff check .
 
       - name: Test
-        run: python -m pytest -q
+        run: |
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a python -m pytest -q
+          else
+            python -m pytest -q
+          fi
 
   build:
     needs: test

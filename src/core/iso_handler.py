@@ -42,7 +42,7 @@ class ISOInfo:
 
 # Order matters: more specific names first.
 _DISTRO_PATTERNS = [
-    ("Linux Mint", ["linuxmint", "linux-mint", "mint"]),
+    ("Linux Mint", ["linuxmint", "linux-mint", "linux mint"]),
     ("Ubuntu", ["ubuntu"]),
     ("Debian", ["debian"]),
     ("Pop!_OS", ["pop-os", "popos"]),
@@ -58,7 +58,7 @@ _DISTRO_PATTERNS = [
     ("MX Linux", ["mx-linux", "mxlinux"]),
     ("Alpine Linux", ["alpine"]),
     ("Gentoo", ["gentoo"]),
-    ("Void Linux", ["void"]),
+    ("Void Linux", ["voidlinux", "void"]),
     ("Slackware", ["slackware"]),
     ("Elementary OS", ["elementary"]),
 ]
@@ -108,21 +108,13 @@ class ISOHandler:
         tokens = [t for t in re.split(r"[^a-z0-9]+", lowered) if t]
 
         for distro_name, patterns in _DISTRO_PATTERNS:
-            matched = False
-            for pattern in patterns:
-                pattern_tokens = [t for t in re.split(r"[^a-z0-9]+", pattern) if t]
-                # Match whole tokens (or token prefixes like archlinux) so
-                # "research" does not match "arch".
-                if any(
-                    token == pattern_tokens[0] or token.startswith(pattern_tokens[0])
-                    for token in tokens
-                ) and (
-                    len(pattern_tokens) == 1
-                    or any(pattern in lowered for pattern in patterns)
-                ):
-                    matched = True
-                    break
-            if matched:
+            # Require non-alphanumeric boundaries so "archive" does not match
+            # "arch" and "minty" does not match "mint"; compound names such
+            # as "archlinux"/"voidlinux" are listed as their own patterns.
+            if any(
+                re.search(rf"(?<![a-z0-9]){re.escape(pattern)}(?![a-z0-9])", lowered)
+                for pattern in patterns
+            ):
                 info.distro_name = distro_name
                 break
 

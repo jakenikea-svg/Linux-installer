@@ -64,6 +64,25 @@ _SQUASHFS_NAMES = ["filesystem.squashfs", "livefilesystem.squashfs",
                    "rootfs.squashfs", "system.squashfs"]
 
 
+def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, label: str) -> str:
+    """Shell script (run inside WSL) that copies the staging tree to
+    WSL-native storage, builds the ext4 image there, and copies it back.
+
+    Feeding ``mkfs.ext4 -d`` a tree on the /mnt/c 9p share is slow and can
+    mangle symlinks; on native ext4 (the WSL home VHD) both are faithful.
+    """
+    return (
+        "set -e; "
+        "work=\"$HOME/.cache/linux-os-installer\"; "
+        "rm -rf \"$work/stage\" \"$work/root.img\"; "
+        "mkdir -p \"$work\"; "
+        f"cp -a {shlex.quote(staging_wsl)} \"$work/stage\"; "
+        f"mkfs.ext4 -q -U {shlex.quote(uuid)} -L {shlex.quote(label[:16])} "
+        f"-d \"$work/stage\" \"$work/root.img\" {int(blocks)}; "
+        f"cp -a \"$work/root.img\" {shlex.quote(image_wsl)}"
+    )
+
+
 def dir_size(path: str) -> int:
     total = 0
     for dirpath, _dirs, filenames in os.walk(path):
@@ -470,13 +489,11 @@ rm -f -- /opt/linux-installer/firstboot.sh
                 except ValueError:
                     return str(p)  # already a WSL-native path
 
-            wsl_cmd = ["mkfs.ext4"] + mkfs_args[:-2] + [
-                _to_wsl(staging_dir),
-                _to_wsl(image_path),
-                mkfs_args[-1],
-            ]
-            cmd = [tools.wsl_available(), "-e"] + wsl_cmd
-            self._log("Creating ext4 image via WSL2...")
+            script = _wsl_mkfs_script(
+                _to_wsl(staging_dir), _to_wsl(image_path), blocks, root_uuid, label,
+            )
+            cmd = [tools.wsl_available(), "-e", "sh", "-lc", script]
+            self._log("Creating ext4 image via WSL2 (staging copied to WSL-native storage)...")
         else:
             return False, (
                 "mkfs.ext4 not found. Install e2fsprogs on Linux, or install "

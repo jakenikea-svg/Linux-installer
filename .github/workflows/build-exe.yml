@@ -5,8 +5,14 @@ name: Build and commit Windows .exe
 # Run it from the Actions tab ("Build and commit Windows .exe" -> Run workflow)
 # or with: gh workflow run build-exe.yml --ref <branch>
 
+# Triggers: manual dispatch, or pushing a change to this workflow file
+# itself (workflow_dispatch only works from the default branch, so the
+# push trigger is what makes one-click rebuilds work from any branch).
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-exe.yml
 
 permissions:
   contents: write

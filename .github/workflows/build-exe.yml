@@ -49,3 +49,5 @@ jobs:
             --target "$GITHUB_REF_NAME"
           echo "Published LinuxOSInstaller.exe to the 'latest' release:"
           sha256sum dist/LinuxOSInstaller.exe
+
+# Rebuild triggered for the dual-boot feature pass.

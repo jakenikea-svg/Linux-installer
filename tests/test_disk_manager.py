@@ -207,3 +207,27 @@ def test_lsblk_failure_falls_back_to_psutil(monkeypatch):
     )
     devices = DiskDetector()._detect_lsblk()
     assert devices and devices[0].device_id == "/dev/sdb1"
+
+
+def test_dualboot_script_shrinks_windows_without_cleaning():
+    from src.core.disk_manager import DiskFormatter
+
+    script = DiskFormatter.create_diskpart_script_dualboot(0, 3, 32768)
+    assert "clean" not in script
+    assert "convert" not in script
+    assert "select disk 0" in script
+    assert "select partition 3" in script
+    assert "shrink desired=32768" in script
+    assert "create partition primary size=32768" in script
+    assert DiskFormatter.LINUX_FS_GUID in script
+    assert "assign" in script
+
+
+def test_dualboot_script_uses_requested_size_and_guid():
+    from src.core.disk_manager import DiskFormatter
+
+    script = DiskFormatter.create_diskpart_script_dualboot(1, 4, 16384)
+    assert "select disk 1" in script
+    assert "select partition 4" in script
+    assert "shrink desired=16384" in script
+    assert "set id=0FC63DAF-8483-4772-8E79-3D69D8477DE4" in script

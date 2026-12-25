@@ -157,6 +157,8 @@ class ISOHandler:
             info.distro_type = "casper"
         elif "live/vmlinuz" in listing or "live/initrd" in listing:
             info.distro_type = "live"
+        elif "liveos/" in listing:
+            info.distro_type = "fedora"
         elif "isolinux/" in listing and "vmlinuz" in listing:
             info.distro_type = "anaconda"
         elif "arch/boot/" in listing:

@@ -101,7 +101,7 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
 
         tk.Label(
             sidebar,
-            text="⚠  Your system disk is\nlocked and can never be\nselected as a target.",
+            text="⚠  Your system disk is locked\nin erase mode. Dual-boot\nmode unlocks it to install\nalongside Windows.",
             bg="#23232f", fg="#c9a227", font=("Segoe UI", 8, "bold"),
             justify="left", anchor="w",
         ).pack(side="bottom", fill="x", padx=14, pady=14, ipadx=8, ipady=8)
@@ -179,6 +179,18 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                     "⚠ SYSTEM" if disk.is_system else ("" if disk.is_selectable else "index ?"),
                 ),
             )
+        if self.install_mode_var.get() == "dualboot":
+            if any(d.is_system and d.index is not None for d in disks):
+                self.disk_label.configure(
+                    text="Select the ⚠ SYSTEM disk — Linux installs alongside Windows.",
+                    foreground="green",
+                )
+            else:
+                self.disk_label.configure(
+                    text="No usable system disk found for dual-boot (needs a known disk index).",
+                    foreground="#e5534b",
+                )
+            return
         selectable = [d for d in disks if d.is_selectable]
         if selectable:
             self.disk_label.configure(
@@ -227,10 +239,10 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
 
         for title, desc in [
             ("Partitioning", "EFI system partition + raw Linux root (no NTFS tricks)"),
-            ("OS extraction", "Squashfs rootfs from the ISO — Ubuntu/Debian-live/Arch style"),
+            ("OS extraction", "Squashfs rootfs — Ubuntu/Debian-live/Arch/Fedora/openSUSE layouts"),
             ("GRUB bootloader", "Written after extraction; failures are reported, not hidden"),
             ("System config", "fstab with real UUIDs, hostname, timezone, first-boot user"),
-            ("Safety first", "Your system disk is locked out of the target list"),
+            ("Safety first", "Erase mode locks the system disk; dual-boot shrinks Windows instead"),
         ]:
             row = ttk.Frame(f)
             row.pack(fill="x", pady=3)
@@ -242,7 +254,7 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         ttk.Label(
             card,
             text="• A Linux ISO (squashfs-based live image, x86_64)\n"
-                 "• A target drive, 8 GB or larger (everything on it will be erased)\n"
+                 "• A target drive, 8 GB or larger (erase mode wipes it; dual-boot shrinks Windows)\n"
                  "• 7-Zip installed (https://7-zip.org)\n"
                  "• On Windows: WSL2 with e2fsprogs, or run from Linux\n"
                  "• Administrator privileges",
@@ -311,11 +323,36 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
     def _build_disk(self):
         f = ttk.Frame(self.content)
         self.frames[2] = f
-        ttk.Label(
+
+        mode_frame = ttk.LabelFrame(f, text="Install mode", padding=8)
+        mode_frame.pack(fill="x", pady=(8, 8))
+        self.install_mode_var = tk.StringVar(value="erase")
+        ttk.Radiobutton(
+            mode_frame, text="Erase whole disk (USB / external drive)",
+            variable=self.install_mode_var, value="erase",
+            command=self._sync_install_mode,
+        ).pack(anchor="w")
+        ttk.Radiobutton(
+            mode_frame, text="Install alongside Windows (same disk, dual-boot — UEFI/GPT)",
+            variable=self.install_mode_var, value="dualboot",
+            command=self._sync_install_mode,
+        ).pack(anchor="w")
+        self.dualboot_gb_var = tk.StringVar(value="32")
+        self._dualboot_size_row = ttk.Frame(mode_frame)
+        ttk.Label(self._dualboot_size_row, text="Linux size (GB):",
+                  font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Entry(self._dualboot_size_row, textvariable=self.dualboot_gb_var,
+                  font=("Segoe UI", 9), width=8).pack(side="left", padx=6)
+        ttk.Label(self._dualboot_size_row,
+                  text="taken from the Windows partition (Windows keeps ≥ 16 GB)",
+                  font=("Segoe UI", 8)).pack(side="left")
+
+        self._disk_warn = ttk.Label(
             f, text="ALL DATA on the selected drive will be permanently erased.\n"
                     "The system disk is shown locked and cannot be selected.",
             font=("Segoe UI", 9), foreground="#e5534b", justify="left",
-        ).pack(anchor="w", pady=(8, 8))
+        )
+        self._disk_warn.pack(anchor="w", pady=(0, 8))
 
         cols = ("type", "drive", "label", "size", "model", "state")
         self.disk_tree = ttk.Treeview(f, columns=cols, show="headings", height=7, selectmode="browse")
@@ -333,6 +370,42 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         self.disk_label = ttk.Label(bottom, text="", font=("Segoe UI", 9))
         self.disk_label.pack(side="left", padx=10)
 
+    def _sync_install_mode(self):
+        """React to the erase/dual-boot radio: warning text, size row,
+        boot-mode availability, and disk-list semantics."""
+        dual = self.install_mode_var.get() == "dualboot"
+        if dual:
+            self._dualboot_size_row.pack(fill="x", pady=(6, 0))
+            self._disk_warn.configure(
+                text="Windows stays intact: its partition shrinks by the Linux size "
+                     "and both systems share the EFI partition.\n"
+                     "Select the ⚠ SYSTEM disk below. Back up important files first."
+            )
+        else:
+            self._dualboot_size_row.pack_forget()
+            self._disk_warn.configure(
+                text="ALL DATA on the selected drive will be permanently erased.\n"
+                     "The system disk is shown locked and cannot be selected."
+            )
+        for radio in self._boot_radios.values():
+            val = radio.cget("value")
+            radio.configure(state="disabled" if dual and val != "uefi" else "normal")
+        if dual:
+            self.boot_mode_var.set("uefi")
+            self._boot_note.configure(
+                text="Dual-boot installs via UEFI on the shared EFI partition.")
+        else:
+            self._boot_note.configure(text="")
+        self.selected_disk = None
+        if getattr(self, "disks", None):
+            self._handle_disks_result(self.disks)
+        if self.step == 2:
+            self._subheading.configure(text=(
+                "Shrink Windows and install Linux alongside it on the system disk."
+                if dual else
+                "The system disk is locked and cannot be selected."
+            ))
+
     def _refresh_disks(self):
         self.selected_disk = None
 
@@ -348,24 +421,34 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             return
         idx = int(sel[0])
         disk = self.disks[idx]
-        if disk.is_system:
+        dual = self.install_mode_var.get() == "dualboot"
+        usable = disk.is_selectable or (dual and disk.is_system and disk.index is not None)
+        if not usable:
             self.disk_tree.selection_remove(sel[0])
             self.selected_disk = None
-            self.disk_label.configure(
-                text="⛔ That is your system disk — it is locked and cannot be used.",
-                foreground="#e5534b",
-            )
+            if disk.is_system:
+                text = "⛔ That is your system disk — locked in erase mode. Switch to dual-boot to use it."
+            else:
+                text = "⛔ This drive's disk index is unknown, so it cannot be partitioned safely."
+            self.disk_label.configure(text=text, foreground="#e5534b")
             return
-        if not disk.is_selectable:
+        if dual and not disk.is_system:
             self.disk_tree.selection_remove(sel[0])
             self.selected_disk = None
             self.disk_label.configure(
-                text="⛔ This drive's disk index is unknown, so it cannot be partitioned safely.",
+                text="⛔ Dual-boot installs alongside Windows on the SYSTEM disk. "
+                     "Pick the ⚠ SYSTEM drive, or use erase mode for this drive.",
                 foreground="#e5534b",
             )
             return
         self.selected_disk = disk
-        self.disk_label.configure(text=f"Selected: {disk.display_name}", foreground="green")
+        if dual:
+            self.disk_label.configure(
+                text=f"Selected: {disk.display_name} — Linux installs ALONGSIDE Windows.",
+                foreground="green",
+            )
+        else:
+            self.disk_label.configure(text=f"Selected: {disk.display_name}", foreground="green")
 
     # -- step 4: settings ------------------------------------------------------------
 
@@ -375,6 +458,7 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
 
         ttk.Label(f, text="Boot mode:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 4))
         self.boot_mode_var = tk.StringVar(value="hybrid")
+        self._boot_radios = {}
         for val, text, desc in [
             ("hybrid", "Hybrid (UEFI + BIOS)", "Works on almost any machine. Recommended."),
             ("uefi", "UEFI only", "Modern machines (2012+)."),
@@ -382,8 +466,12 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         ]:
             row = ttk.Frame(f)
             row.pack(fill="x", padx=6, pady=1)
-            ttk.Radiobutton(row, text=text, variable=self.boot_mode_var, value=val).pack(anchor="w")
+            radio = ttk.Radiobutton(row, text=text, variable=self.boot_mode_var, value=val)
+            radio.pack(anchor="w")
+            self._boot_radios[val] = radio
             ttk.Label(row, text=f" — {desc}", font=("Segoe UI", 8)).pack(anchor="w", padx=24)
+        self._boot_note = ttk.Label(f, text="", font=("Segoe UI", 8), foreground="#c9a227")
+        self._boot_note.pack(anchor="w", padx=6)
 
         settings = ttk.LabelFrame(f, text="System settings", padding=10)
         settings.pack(fill="x", pady=(14, 0))
@@ -455,6 +543,7 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         self.confirm_labels = {}
         for label, key in [("ISO file", "iso"), ("Distribution", "distro"), ("Target drive", "disk"),
                            ("Disk size", "disk_size"), ("Disk index", "disk_index"),
+                           ("Install mode", "mode"), ("Linux size", "linsize"),
                            ("Boot mode", "bootmode"), ("Hostname", "hostname"),
                            ("Username", "username"), ("Timezone", "tz")]:
             row = ttk.Frame(frame)
@@ -464,16 +553,18 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             lbl.pack(side="left", fill="x", expand=True)
             self.confirm_labels[key] = lbl
 
-        ttk.Label(
+        self._confirm_warn = ttk.Label(
             f, text="⚠  ALL DATA on the target drive will be erased permanently. This cannot be undone.",
             font=("Segoe UI", 10, "bold"), foreground="#e5534b",
-        ).pack(anchor="w", pady=(10, 6))
+        )
+        self._confirm_warn.pack(anchor="w", pady=(10, 6))
 
         self.erase_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self._erase_check = ttk.Checkbutton(
             f, text="I understand — erase the target drive and install Linux",
             variable=self.erase_var, command=self._update_confirm_next,
-        ).pack(anchor="w")
+        )
+        self._erase_check.pack(anchor="w")
 
     def _update_confirm_next(self):
         self.btn_next.configure(state="normal" if self.erase_var.get() else "disabled",
@@ -487,6 +578,22 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             self.confirm_labels["disk"].configure(text=self.selected_disk.display_name)
             self.confirm_labels["disk_size"].configure(text=f"{self.selected_disk.size_gb:.1f} GB")
             self.confirm_labels["disk_index"].configure(text=str(self.selected_disk.index))
+        dual = self.install_mode_var.get() == "dualboot"
+        self.confirm_labels["mode"].configure(
+            text="Install alongside Windows (dual-boot)" if dual else "Erase whole disk")
+        self.confirm_labels["linsize"].configure(
+            text=f"{self.dualboot_gb_var.get()} GB (from the Windows partition)" if dual else "—")
+        if dual:
+            self._confirm_warn.configure(
+                text=f"⚠  The Windows partition will shrink by {self.dualboot_gb_var.get()} GB. "
+                     "Windows files are not erased — but back up anything important first.")
+            self._erase_check.configure(
+                text="I understand — shrink Windows and install Linux alongside it")
+        else:
+            self._confirm_warn.configure(
+                text="⚠  ALL DATA on the target drive will be erased permanently. This cannot be undone.")
+            self._erase_check.configure(
+                text="I understand — erase the target drive and install Linux")
         self.confirm_labels["bootmode"].configure(text=self.boot_mode)
         self.confirm_labels["hostname"].configure(text=self.install_config.hostname)
         self.confirm_labels["username"].configure(text=self.install_config.username)
@@ -542,10 +649,16 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         self.log_text.configure(state="disabled")
         self.btn_cancel_install.configure(state="normal")
 
+        try:
+            dualboot_mb = int(self.dualboot_gb_var.get()) * 1024
+        except ValueError:
+            dualboot_mb = 32 * 1024
         engine = InstallEngine(
             iso_path=self.iso_path,
             target_disk=self.selected_disk,
             boot_mode=self.boot_mode,
+            install_mode=self.install_mode_var.get(),
+            dualboot_size_mb=dualboot_mb,
             install_config=self.install_config,
             callback=lambda phase, progress, msg: self._ui_queue.put(
                 ("install_log", (phase, progress, msg))
@@ -612,9 +725,9 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         headings = {
             0: ("Welcome", "Install Linux directly onto a USB drive, HDD or SD card."),
             1: ("Select ISO", "Choose the Linux ISO you downloaded."),
-            2: ("Select target drive", "The system disk is locked and cannot be selected."),
+            2: ("Select target drive", "Erase a drive, or install alongside Windows."),
             3: ("Settings", "Boot mode, hostname, user and password."),
-            4: ("Review & confirm", "Check everything before the drive is erased."),
+            4: ("Review & confirm", "Check everything before installing."),
             5: ("Installing…", "Do not unplug the drive while this runs."),
             6: ("Done", ""),
         }
@@ -661,9 +774,23 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                 return
         elif self.step == 2:
             if self.selected_disk is None:
-                messagebox.showwarning("No drive", "Select a target drive (the system disk is locked).")
+                messagebox.showwarning("No drive", "Select a target drive first.")
                 return
-            if not self.selected_disk.is_selectable:
+            if self.install_mode_var.get() == "dualboot":
+                if not self.selected_disk.is_system:
+                    messagebox.showwarning(
+                        "Dual-boot", "Dual-boot installs alongside Windows on the SYSTEM disk.")
+                    return
+                try:
+                    gb = int(self.dualboot_gb_var.get())
+                except ValueError:
+                    messagebox.showwarning("Linux size", "Enter a whole number of GB for the Linux partition.")
+                    return
+                if gb < 8:
+                    messagebox.showwarning("Linux size", "Linux needs at least 8 GB.")
+                    return
+                self._dualboot_gb = gb
+            elif not self.selected_disk.is_selectable:
                 messagebox.showwarning("Drive locked", "That drive cannot be safely partitioned.")
                 return
         elif self.step == 3:
@@ -679,12 +806,17 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             self.install_config.username = values["username"]
             self.install_config.password = values["password"]
             self.install_config.timezone = values["timezone"]
-            self.boot_mode = self.boot_mode_var.get()
+            self.boot_mode = "uefi" if self.install_mode_var.get() == "dualboot" else self.boot_mode_var.get()
         elif self.step == 4:
-            if not messagebox.askyesno(
-                "Final confirmation",
-                f"All data on {self.selected_disk.display_name} will be ERASED.\n\nProceed?",
-            ):
+            if self.install_mode_var.get() == "dualboot":
+                prompt = (
+                    f"Windows on {self.selected_disk.display_name} will shrink by "
+                    f"{self.dualboot_gb_var.get()} GB and Linux will be installed "
+                    "alongside it.\n\nProceed?"
+                )
+            else:
+                prompt = f"All data on {self.selected_disk.display_name} will be ERASED.\n\nProceed?"
+            if not messagebox.askyesno("Final confirmation", prompt):
                 return
             self.step = 5
             self._show_step(5)

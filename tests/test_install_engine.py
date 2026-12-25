@@ -65,6 +65,7 @@ class FakeGrub:
         self.calls = calls
         self.write_efi = write_efi
         self.write_cfg = write_cfg
+        self.dualboot_seen = None
 
     def bios_assets_available(self):
         return True
@@ -77,8 +78,9 @@ class FakeGrub:
         cfg.write_text(f"linux /boot/vmlinuz root=UUID={root_uuid}\n")
         return cfg
 
-    def install(self, staging_dir, efi_mount, root_uuid, disk_writer=None, bios_offset=512):
+    def install(self, staging_dir, efi_mount, root_uuid, disk_writer=None, bios_offset=512, dualboot=False):
         self.calls.append("grub")
+        self.dualboot_seen = dualboot
         if self.write_efi:
             boot = Path(efi_mount) / "EFI" / "Boot"
             boot.mkdir(parents=True, exist_ok=True)
@@ -89,7 +91,9 @@ class FakeGrub:
 
 
 def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_mode="uefi",
-                 image_verifier=None):
+                 image_verifier=None, install_mode="erase", dualboot_size_mb=16 * 1024,
+                 windows_partition_finder=None, esp_letter_finder=None, letter_finder=None,
+                 on_partition=None):
     esp = tmp_path / "esp"
     esp.mkdir(exist_ok=True)
     root_file = tmp_path / "root.img"
@@ -99,6 +103,8 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
 
     def partitioner(disk, boot_mode, config, log):
         calls.append("partition")
+        if on_partition is not None:
+            on_partition()
         if holder is not None:
             holder["engine"].cancel()
         return True, "partitioned"
@@ -108,6 +114,8 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         iso_path=_iso(tmp_path),
         target_disk=target or _disk(),
         boot_mode=boot_mode,
+        install_mode=install_mode,
+        dualboot_size_mb=dualboot_size_mb,
         install_config=InstallConfig(password="password123"),
         callback=lambda phase, progress, msg: phases.append(phase),
         partitioner=partitioner,
@@ -115,7 +123,9 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         grub_factory=lambda: grub,
         volume_writer_factory=lambda letter: FileRawWriter(str(root_file), mode="r+b"),
         disk_writer_factory=lambda idx: FileRawWriter(str(root_file), mode="r+b"),
-        letter_finder=lambda idx: [str(esp), str(root_file)],
+        letter_finder=letter_finder or (lambda idx: [str(esp), str(root_file)]),
+        windows_partition_finder=windows_partition_finder,
+        esp_letter_finder=esp_letter_finder,
         partition_offset_finder=lambda idx, n: 1024 * 1024,
         volume_serial_reader=lambda letter: 0x12345678,
         image_verifier=image_verifier or (lambda path, uuid: (True, "verified")),
@@ -253,3 +263,99 @@ def test_bad_image_never_reaches_disk_write(tmp_path, monkeypatch):
     # Nothing was written to the target as a result of the bad image.
     assert set(root_file.read_bytes()) == {0}
     assert phases[-1] is InstallPhase.FAILED
+
+
+# --- dual-boot (alongside Windows, same disk) -----------------------------------
+
+def _dualboot_setup(tmp_path, calls, *, disk_kw=None, size_mb=16 * 1024,
+                    win_bytes=100 * 1024**3, boot_mode="uefi"):
+    """Engine wired for dual-boot against fakes; returns (engine, grub, state)."""
+    state = {"partitioned": False}
+    root_file = tmp_path / "root.img"
+    root_file.write_bytes(b"\x00" * (2 * 1024 * 1024))
+    esp = tmp_path / "esp"
+    win_boot = esp / "EFI" / "Microsoft" / "Boot"
+    win_boot.mkdir(parents=True, exist_ok=True)
+    (win_boot / "bootmgfw.efi").write_bytes(b"WIN")
+
+    def letter_finder(idx):
+        return ["C:", str(root_file)] if state["partitioned"] else ["C:"]
+
+    grub = FakeGrub(calls)
+    merged = dict(is_system=True, partition_style="GPT", size_bytes=128 * 1024**3)
+    merged.update(disk_kw or {})
+    engine, _phases, _fs, _ = _make_engine(
+        tmp_path, calls,
+        target=_disk(**merged),
+        grub=grub, boot_mode=boot_mode,
+        install_mode="dualboot", dualboot_size_mb=size_mb,
+        windows_partition_finder=lambda idx: (3, win_bytes),
+        esp_letter_finder=lambda idx: str(esp),
+        letter_finder=letter_finder,
+        on_partition=lambda: state.update(partitioned=True),
+    )
+    return engine, grub, state
+
+
+def test_dualboot_happy_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, grub, _ = _dualboot_setup(tmp_path, calls)
+    ok, msg = engine.run()
+    assert ok is True, msg
+    assert calls[0] == "partition"
+    assert grub.dualboot_seen is True
+    # Windows boot file on the shared ESP survived untouched.
+    assert (tmp_path / "esp" / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi").read_bytes() == b"WIN"
+
+
+def test_dualboot_refuses_non_system_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _ = _dualboot_setup(tmp_path, calls, disk_kw={"is_system": False})
+    ok, msg = engine.run()
+    assert ok is False
+    assert "system disk" in msg.lower()
+    assert "partition" not in calls
+
+
+def test_dualboot_requires_uefi(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _ = _dualboot_setup(tmp_path, calls, boot_mode="hybrid")
+    ok, msg = engine.run()
+    assert ok is False
+    assert "dual-boot" in msg.lower()
+    assert "partition" not in calls
+
+
+def test_dualboot_requires_gpt(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _ = _dualboot_setup(tmp_path, calls, disk_kw={"partition_style": "MBR"})
+    ok, msg = engine.run()
+    assert ok is False
+    assert "GPT" in msg
+    assert "partition" not in calls
+
+
+def test_dualboot_size_limits_checked_before_shrinking(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    # 16 GB Linux out of a 24 GB Windows partition would leave < 16 GB reserve.
+    engine, _, _ = _dualboot_setup(tmp_path, calls, win_bytes=24 * 1024**3)
+    ok, msg = engine.run()
+    assert ok is False
+    assert "partition" not in calls
+    # Below the 8 GB minimum.
+    calls = []
+    engine, _, _ = _dualboot_setup(tmp_path, calls, size_mb=4 * 1024)
+    ok, msg = engine.run()
+    assert ok is False
+    assert "partition" not in calls
+
+
+def test_dualboot_image_size_is_partition_minus_safety_margin(tmp_path):
+    calls = []
+    engine, _, _ = _dualboot_setup(tmp_path, calls, size_mb=20 * 1024)
+    assert engine._image_size_bytes() == 20 * 1024 * 1024 * 1024 - 8 * 1024 * 1024

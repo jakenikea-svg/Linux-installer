@@ -106,7 +106,7 @@ def chrome(d, step, heading, sub, next_label="Next  ›", back_enabled=True):
     # safety card (sidebar bottom)
     box = [28, H - 176, SIDEBAR_W - 28, H - 28]
     rr(d, box, 18, fill=CARD, outline=(46, 46, 61))
-    lines = wrap(d, "⚠  Your system disk is locked and can never be selected as a target.", F_SAFETY, box[2] - box[0] - 36)
+    lines = wrap(d, "⚠  Your system disk is locked in erase mode. Dual-boot mode unlocks it to install alongside Windows.", F_SAFETY, box[2] - box[0] - 36)
     y = box[1] + 22
     for line in lines:
         text(d, box[0] + 18, y, line, F_SAFETY, AMBER)
@@ -185,12 +185,22 @@ def screen_iso():
 def screen_disk():
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
-    chrome(d, 2, "Select target drive", "The system disk is shown locked and cannot be selected.")
-    text(d, MAIN_X, 200, "ALL DATA on the selected drive will be permanently erased.", F_BODY_B, RED)
-    text(d, MAIN_X, 242, "The system disk is shown locked and cannot be selected.", F_BODY, RED)
+    chrome(d, 2, "Select target drive", "Erase a drive, or install alongside Windows.")
+    y = card(d, 182, "Install mode", h=176)
+    for label, chosen in [
+        ("Erase whole disk (USB / external drive)", True),
+        ("Install alongside Windows (same disk, dual-boot \u2014 UEFI/GPT)", False),
+    ]:
+        d.ellipse([MAIN_X + 32, y, MAIN_X + 64, y + 32], outline=MUTED, width=3)
+        if chosen:
+            d.ellipse([MAIN_X + 41, y + 9, MAIN_X + 55, y + 23], fill=BLUE)
+        text(d, MAIN_X + 84, y - 4, label, F_BODY)
+        y += 52
+    text(d, MAIN_X, 384, "ALL DATA on the selected drive will be permanently erased.", F_BODY_B, RED)
+    text(d, MAIN_X, 426, "The system disk is shown locked and cannot be selected.", F_BODY, RED)
     cols = [(MAIN_X, "Type"), (MAIN_X + 250, "Drive"), (MAIN_X + 400, "Label"),
             (MAIN_X + 580, "Size"), (MAIN_X + 780, "Model"), (MAIN_X + 1160, "State")]
-    y = 330
+    y = 514
     for x, label in cols:
         text(d, x, y, label, F_SMALL_B, MUTED)
     d.line([MAIN_X, y + 36, MAIN_R, y + 36], fill=LINE, width=2)

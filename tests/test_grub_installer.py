@@ -131,3 +131,28 @@ def test_signed_shim_preferred_over_unsigned_assets(tmp_path):
     # Secure Boot systems need the signed shim as the fallback binary.
     assert (efi / "EFI" / "Boot" / "BOOTX64.EFI").read_bytes() == b"SIGNED-SHIM"
     assert (efi / "EFI" / "Boot" / "grubx64.efi").read_bytes() == b"STAGED-GRUB"
+
+
+def test_dualboot_cfg_includes_windows_chainloader():
+    cfg = GrubInstaller().generate_grub_cfg(ROOT_UUID, windows_entry=True)
+    assert "chainloader /EFI/Microsoft/Boot/bootmgfw.efi" in cfg
+    assert f"root=UUID={ROOT_UUID}" in cfg
+    # Default (erase-mode) cfg must not gain a Windows entry.
+    plain = GrubInstaller().generate_grub_cfg(ROOT_UUID)
+    assert "bootmgfw" not in plain
+
+
+def test_install_dualboot_preserves_microsoft_esp_files(tmp_path):
+    assets = _assets(tmp_path)
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    efi = tmp_path / "esp"
+    win = efi / "EFI" / "Microsoft" / "Boot"
+    win.mkdir(parents=True)
+    (win / "bootmgfw.efi").write_bytes(b"WIN")
+    grub = GrubInstaller(boot_mode="uefi", assets_dir=str(assets))
+    ok, msg = grub.install(str(staging), str(efi), ROOT_UUID, dualboot=True)
+    assert ok is True, msg
+    assert (win / "bootmgfw.efi").read_bytes() == b"WIN"
+    assert (efi / "EFI" / "Boot" / "BOOTX64.EFI").read_bytes() == b"GRUB-EFI"
+    assert "Windows Boot Manager" in (efi / "grub" / "grub.cfg").read_text()

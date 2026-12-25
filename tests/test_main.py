@@ -116,3 +116,38 @@ def test_cli_validates_flag_hostname_even_on_dry_run(tmp_path, monkeypatch):
                     "--timezone", "UTC", "--password-env", "INSTALLER_PW", "--assume-yes"])
     assert rc == 2
     assert FakeEngine.created == []
+
+
+def test_cli_dualboot_happy(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "0",
+                    "--alongside-windows", "--linux-size-gb", "24"] + FULL_ARGS[1:])
+    assert rc == 0
+    kwargs = FakeEngine.created[0]
+    assert kwargs["target_disk"].index == 0
+    assert kwargs["install_mode"] == "dualboot"
+    assert kwargs["dualboot_size_mb"] == 24 * 1024
+    assert kwargs["boot_mode"] == "uefi"
+
+
+def test_cli_dualboot_rejects_non_system_disk(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1",
+                    "--alongside-windows"] + FULL_ARGS[1:])
+    assert rc == 2
+    assert FakeEngine.created == []
+
+
+def test_cli_dualboot_size_minimum(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "0",
+                    "--alongside-windows", "--linux-size-gb", "4"] + FULL_ARGS[1:])
+    assert rc == 2
+    assert FakeEngine.created == []
+
+
+def test_cli_erase_passes_erase_mode(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1"] + FULL_ARGS[1:])
+    assert rc == 0
+    assert FakeEngine.created[0]["install_mode"] == "erase"

@@ -308,6 +308,9 @@ class DiskFormatter:
     EFI_LABEL = "EFI"
     BOOT_LABEL = "BOOT"
     BIOS_BOOT_GUID = "21686148-6449-6E6F-744E-656564454649"
+    # GPT partition-type GUIDs: Linux filesystem data; EFI System Partition.
+    LINUX_FS_GUID = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+    ESP_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 
     @staticmethod
     def create_diskpart_script_uefi(disk_index: int, efi_mb: int = 512) -> str:
@@ -347,6 +350,22 @@ assign
 create partition primary size={bios_boot_mb}
 set id={DiskFormatter.BIOS_BOOT_GUID}
 create partition primary
+assign
+exit
+"""
+
+    @staticmethod
+    def create_diskpart_script_dualboot(
+        disk_index: int, windows_partition: int, linux_mb: int
+    ) -> str:
+        """Same-disk dual-boot layout: shrink the Windows partition by
+        ``linux_mb`` and create a raw Linux partition in the freed space.
+        Never cleans or converts the disk — Windows keeps booting."""
+        return f"""select disk {disk_index}
+select partition {windows_partition}
+shrink desired={linux_mb}
+create partition primary size={linux_mb}
+set id={DiskFormatter.LINUX_FS_GUID}
 assign
 exit
 """
@@ -416,6 +435,75 @@ exit
         import wmi
 
         return DiskDetector()._get_drive_letters(wmi.WMI(), disk_index)
+
+    @staticmethod
+    def _letters_by_partition(wmi_conn, disk_index: int) -> dict[int, str]:
+        """Map 0-based WMI partition numbers to drive letters for one disk."""
+        wanted = {}
+        for partition in wmi_conn.Win32_DiskPartition():
+            if partition.DiskIndex == disk_index:
+                wanted[partition.DeviceID] = DiskDetector._partition_number(partition.DeviceID)
+        found = {}
+        for logical in wmi_conn.Win32_LogicalDiskToPartition():
+            match = re.search(r'DeviceID="([^"]+)"', str(logical.Antecedent))
+            if not match or match.group(1) not in wanted:
+                continue
+            letter_match = re.search(r'DeviceID="([A-Za-z]:)"', str(logical.Dependent))
+            if letter_match:
+                found[wanted[match.group(1)]] = letter_match.group(1)
+        return found
+
+    @staticmethod
+    def get_windows_os_partition(disk_index: int) -> tuple[int, int] | None:
+        """(1-based diskpart partition number, size_bytes) of the partition
+        hosting the running Windows OS, or None when not identifiable."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import wmi
+
+            for partition in wmi.WMI().Win32_DiskPartition():
+                if partition.DiskIndex != disk_index:
+                    continue
+                if partition.BootPartition in (True, "True", "true", 1):
+                    number = DiskDetector._partition_number(partition.DeviceID) + 1
+                    return number, int(partition.Size or 0)
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def get_esp_letter(disk_index: int) -> str | None:
+        """Drive letter of the disk's EFI System Partition (GPT), assigning
+        one via diskpart when the ESP has none. None when no ESP is found."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import wmi
+
+            conn = wmi.WMI()
+            esp_number = None
+            for partition in conn.Win32_DiskPartition():
+                if partition.DiskIndex != disk_index:
+                    continue
+                ptype = str(getattr(partition, "Type", "") or "")
+                if "EFI" in ptype.upper():
+                    esp_number = DiskDetector._partition_number(partition.DeviceID)
+                    break
+            if esp_number is None:
+                return None
+            letter = DiskFormatter._letters_by_partition(conn, disk_index).get(esp_number)
+            if letter:
+                return letter
+            script = (
+                f"select disk {disk_index}\n"
+                f"select partition {esp_number + 1}\n"
+                "assign\nexit\n"
+            )
+            DiskFormatter.run_diskpart(script)
+            return DiskFormatter._letters_by_partition(conn, disk_index).get(esp_number)
+        except Exception:
+            return None
 
     @staticmethod
     def get_partition_offset(disk_index: int, partition_number: int) -> int | None:

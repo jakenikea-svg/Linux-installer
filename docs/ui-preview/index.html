@@ -84,7 +84,7 @@
   <aside class="sidebar">
     <div class="brand"><h1>Linux OS Installer</h1><p>Install Linux directly<br>onto a drive</p></div>
     <nav class="steps" id="steps"></nav>
-    <div class="safety">⚠&nbsp; Your system disk is locked and can never be selected as a target.</div>
+    <div class="safety">⚠&nbsp; Your system disk is locked in erase mode. Dual-boot mode unlocks it to install alongside Windows.</div>
   </aside>
   <section class="main">
     <h2 id="heading">Welcome</h2>
@@ -126,6 +126,11 @@
 
       <!-- 3 Disk -->
       <div class="screen" data-title="Select target drive" data-sub="The system disk is shown locked and cannot be selected.">
+        <div class="card">
+          <h3>Install mode</h3>
+          <label class="radio"><input type="radio" name="mode" checked> Erase whole disk (USB / external drive)</label>
+          <label class="radio"><input type="radio" name="mode"> Install alongside Windows (same disk, dual-boot — UEFI/GPT)</label>
+        </div>
         <p class="warn">ALL DATA on the selected drive will be permanently erased.<br>The system disk is shown locked and cannot be selected.</p>
         <table>
           <tr><th>Type</th><th>Drive</th><th>Label</th><th>Size</th><th>Model</th><th>State</th></tr>

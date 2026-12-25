@@ -51,3 +51,5 @@ jobs:
           sha256sum dist/LinuxOSInstaller.exe
 
 # Rebuild triggered for the dual-boot feature pass.
+
+# Rebuild triggered for the sandbox-E2E bugfix pass.

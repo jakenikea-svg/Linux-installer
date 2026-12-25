@@ -296,8 +296,44 @@ class FilesystemInstaller:
                 pass
             if os.path.isdir(os.path.join(staging_dir, "etc")):
                 return True
-        ok, _msg = self._run_7z(seven_zip, image_path, staging_dir)
-        return ok and os.path.isdir(os.path.join(staging_dir, "etc"))
+        # 7-Zip exits nonzero when it skips absolute symlinks even though
+        # the tree itself extracted fine; judge success by the result.
+        self._run_7z(seven_zip, image_path, staging_dir)
+        return os.path.isdir(os.path.join(staging_dir, "etc"))
+
+    def _extract_squashfs(self, seven_zip: str, squashfs_path: str, dest_dir: str) -> bool:
+        """Extract a squashfs into dest_dir. unsquashfs is preferred (it
+        preserves absolute symlinks, devices and xattrs); 7-Zip is the
+        fallback — modern 7-Zip refuses absolute symlinks and exits
+        nonzero while still extracting the rest of the tree, so success
+        is judged by the presence of rootfs markers, not the exit code."""
+        def _has_marker() -> bool:
+            return (
+                os.path.isfile(os.path.join(dest_dir, "rootfs.img"))
+                or os.path.isdir(os.path.join(dest_dir, "etc"))
+            )
+
+        unsquashfs = tools.find_unsquashfs()
+        if unsquashfs:
+            try:
+                result = subprocess.run(
+                    [unsquashfs, "-f", "-d", dest_dir, squashfs_path],
+                    capture_output=True, text=True, timeout=3600,
+                )
+                if result.returncode == 0 and _has_marker():
+                    return True
+                self._log("unsquashfs failed; falling back to 7-Zip.")
+            except (OSError, subprocess.TimeoutExpired):
+                self._log("unsquashfs could not run; falling back to 7-Zip.")
+        ok, _msg = self._run_7z(seven_zip, squashfs_path, dest_dir)
+        if _has_marker():
+            if not ok:
+                self._log(
+                    "Warning: 7-Zip reported errors (it skips absolute symlinks); "
+                    "the tree was extracted, but dangling absolute links may be missing."
+                )
+            return True
+        return False
 
     def _extract_squashfs_tree(
         self, seven_zip: str, squashfs_path: str, staging_dir: str
@@ -310,9 +346,11 @@ class FilesystemInstaller:
         """
         tmp = tempfile.mkdtemp(prefix="linuxinst_sq_")
         try:
-            ok, msg = self._run_7z(seven_zip, squashfs_path, tmp)
-            if not ok:
-                return False, msg
+            if not self._extract_squashfs(seven_zip, squashfs_path, tmp):
+                return False, (
+                    f"Extracting {os.path.basename(squashfs_path)} produced no usable "
+                    "root filesystem (7-Zip failed; unsquashfs not available or also failed)."
+                )
             nested = os.path.join(tmp, "rootfs.img")
             if os.path.isfile(nested):
                 self._log("Nested rootfs.img found inside the squashfs; extracting it...")
@@ -357,8 +395,13 @@ class FilesystemInstaller:
         try:
             self._log("Extracting ISO contents...")
             ok, msg = self._run_7z(seven_zip, iso_path, iso_temp)
-            if not ok:
+            if not ok and not self.find_squashfs(iso_temp, "generic"):
                 return False, msg, "generic"
+            if not ok:
+                self._log(
+                    "Warning: 7-Zip reported errors extracting the ISO; continuing "
+                    "because a root filesystem image was found."
+                )
 
             distro_type = self.detect_distro_type(iso_temp)
             self._log(f"Detected distro type: {distro_type}")

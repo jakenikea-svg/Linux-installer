@@ -12,7 +12,7 @@ def _iso(tmp_path):
     with open(path, "wb") as fh:
         fh.truncate(101 * 1024 * 1024)
         fh.seek(32768)
-        fh.write(b"CD001")
+        fh.write(b"\x01CD001")
     return str(path)
 
 

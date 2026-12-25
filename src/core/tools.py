@@ -54,6 +54,21 @@ def find_grub_mkimage() -> str | None:
     return find_executable(["grub-mkimage", "grub2-mkimage"])
 
 
+def find_unsquashfs() -> str | None:
+    """Native unsquashfs (squashfs-tools). Preferred over 7-Zip for squashfs
+    extraction where available: it preserves symlinks (including absolute
+    ones 7-Zip refuses to create), devices and xattrs faithfully."""
+    found = shutil.which("unsquashfs")
+    if found:
+        return found
+    if sys.platform != "win32":
+        for directory in _POSIX_SBIN:
+            candidate = Path(directory) / "unsquashfs"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def find_debugfs() -> str | None:
     found = shutil.which("debugfs")
     if found:

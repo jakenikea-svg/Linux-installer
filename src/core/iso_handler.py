@@ -84,7 +84,10 @@ class ISOHandler:
         try:
             with open(filepath, "rb") as fh:
                 fh.seek(32768)
-                if fh.read(5) != b"CD001":
+                # Primary Volume Descriptor at sector 16: type byte 0x01
+                # followed by the "CD001" standard identifier.
+                header = fh.read(6)
+                if len(header) < 6 or header[0] != 1 or header[1:] != b"CD001":
                     return False, "Not an ISO 9660 image (missing CD001 signature)."
         except OSError as exc:
             return False, f"Cannot read file: {exc}"

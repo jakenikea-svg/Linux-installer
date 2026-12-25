@@ -209,20 +209,28 @@ def test_create_ext4_image_missing_tool_fails(monkeypatch, installer, tmp_path):
 
 # --- assembly -------------------------------------------------------------------
 
-def _fake_7z_factory(calls, *, with_squashfs=True, fail=False):
+def _fake_7z_factory(calls, *, with_squashfs=True, fail=False, squashfs_rc=0, squashfs_etc=True):
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         if fail:
             return SimpleNamespace(returncode=1, stdout="", stderr="boom")
-        target = cmd[2]
-        out_arg = next(a for a in cmd if a.startswith("-o"))
-        out_dir = out_arg[2:]
-        if target.endswith(".squashfs"):
-            etc = os.path.join(out_dir, "etc")
+        if "unsquashfs" in str(cmd[0]):
+            dest = cmd[cmd.index("-d") + 1]
+            etc = os.path.join(dest, "etc")
             os.makedirs(etc, exist_ok=True)
             with open(os.path.join(etc, "os-release"), "w") as fh:
                 fh.write("ID=test\n")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        target = cmd[2]
+        out_arg = next(a for a in cmd if a.startswith("-o"))
+        out_dir = out_arg[2:]
+        if target.endswith(".squashfs"):
+            if squashfs_etc:
+                etc = os.path.join(out_dir, "etc")
+                os.makedirs(etc, exist_ok=True)
+                with open(os.path.join(etc, "os-release"), "w") as fh:
+                    fh.write("ID=test\n")
+            return SimpleNamespace(returncode=squashfs_rc, stdout="", stderr="")
         # ISO extraction
         casper = os.path.join(out_dir, "casper")
         os.makedirs(casper, exist_ok=True)
@@ -423,3 +431,43 @@ def test_assemble_rootfs_fedora_nested_image(installer, tmp_path, monkeypatch):
     assert (staging / "boot" / "vmlinuz").exists()
     assert (staging / "boot" / "initrd.img").exists()
     assert not (staging / "rootfs.img").exists()
+
+
+# --- extraction tolerance (found by sandbox E2E with real 7-Zip) ----------------
+# Modern 7-Zip refuses absolute symlinks ("Dangerous link path") and exits 2
+# while still extracting the rest of the tree. That must not abort installs.
+
+def test_assemble_tolerates_7z_squashfs_link_errors(installer, tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "find_7z", lambda: "/usr/bin/7z")
+    monkeypatch.setattr(tools, "find_unsquashfs", lambda: None)
+    monkeypatch.setattr(filesystem.subprocess, "run", _fake_7z_factory([], squashfs_rc=2))
+    staging = tmp_path / "stage"
+    ok, msg, _ = installer.assemble_rootfs("fake.iso", str(staging))
+    assert ok is True, msg
+    assert (staging / "etc/os-release").exists()
+
+
+def test_assemble_fails_when_squashfs_extraction_produces_nothing(installer, tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "find_7z", lambda: "/usr/bin/7z")
+    monkeypatch.setattr(tools, "find_unsquashfs", lambda: None)
+    monkeypatch.setattr(
+        filesystem.subprocess, "run",
+        _fake_7z_factory([], squashfs_rc=2, squashfs_etc=False),
+    )
+    ok, msg, _ = installer.assemble_rootfs("fake.iso", str(tmp_path / "stage"))
+    assert ok is False
+    assert "root filesystem" in msg
+
+
+def test_assemble_prefers_unsquashfs_when_available(installer, tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "find_7z", lambda: "/usr/bin/7z")
+    monkeypatch.setattr(tools, "find_unsquashfs", lambda: "/usr/bin/unsquashfs")
+    calls = []
+    monkeypatch.setattr(filesystem.subprocess, "run", _fake_7z_factory(calls))
+    staging = tmp_path / "stage"
+    ok, msg, _ = installer.assemble_rootfs("fake.iso", str(staging))
+    assert ok is True, msg
+    assert any("unsquashfs" in str(c[0]) for c in calls)
+    assert not any(
+        str(c[2]).endswith(".squashfs") for c in calls if "unsquashfs" not in str(c[0])
+    )

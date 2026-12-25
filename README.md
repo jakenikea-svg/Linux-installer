@@ -23,7 +23,7 @@ Squashfs-based live images on x86_64:
 - **Ubuntu family** (casper: Ubuntu, Mint, Pop!_OS, Zorin, Elementary…)
 - **Debian-live family** (Debian, Kali, MX…)
 - **Archiso** (Arch, Manjaro)
-- **Fedora live** (`LiveOS/squashfs.img` wrapping an ext4 `rootfs.img`, also unwrapped for you)
+- **Fedora live** (`LiveOS/squashfs.img` wrapping an ext4 `rootfs.img`; the nested image is unwrapped automatically)
 - **openSUSE-style live** (`boot/<arch>/root` squashfs) and other layouts found by a generic squashfs search
 
 ISOs **without** a squashfs rootfs (installer-only images such as netinst/DVD installers) fail with a clear "unsupported" message instead of a fake success. That constraint is deliberate — copying live-media files to a partition does not produce an installed system.

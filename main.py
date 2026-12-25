@@ -8,7 +8,7 @@ Usage:
     python main.py --cli --iso ubuntu.iso --disk 1 --boot-mode uefi \
         --hostname box1 --username alice --password-env INSTALLER_PW --assume-yes
     python main.py --cli --dry-run ... # validate and print the plan, change nothing
-    python main.py --cli --alongside-windows --linux-size-gb 32 ...  # dual-boot*
+    python main.py --cli --alongside-windows --linux-size-gb 32 ...  # dual-boot: install alongside Windows
 
 Exit codes: 0 success, 1 install/dependency failure, 2 usage/validation error.
 """

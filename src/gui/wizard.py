@@ -789,7 +789,6 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                 if gb < 8:
                     messagebox.showwarning("Linux size", "Linux needs at least 8 GB.")
                     return
-                self._dualboot_gb = gb
             elif not self.selected_disk.is_selectable:
                 messagebox.showwarning("Drive locked", "That drive cannot be safely partitioned.")
                 return

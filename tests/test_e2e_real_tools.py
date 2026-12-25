@@ -14,7 +14,6 @@ directory containing 7z/mksquashfs binaries to use non-PATH builds.
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -249,4 +248,3 @@ def test_engine_dualboot_real_tools(fedora_iso, tmp_path):
     # The built image passes the production verification gate as well.
     img_ok, img_msg = verify_ext4_image(str(rootpart), eng.root_uuid)
     assert img_ok is True, img_msg
-    assert sys.platform != "win32"  # real-tools tests are POSIX-only by construction

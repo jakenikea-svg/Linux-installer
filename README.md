@@ -2,14 +2,14 @@
 
 **Installs Linux from an ISO directly onto a drive** — USB stick, external HDD/SSD, SD card. It extracts the OS, builds a real ext4 filesystem, writes it to the target's root partition, and installs GRUB — like a proper OS installer, not a bootable-USB maker.
 
-> ⚠️ **This tool erases the target disk completely.** Your system disk is detected and locked out of the target list, but double-check the drive you select. Back up anything you care about first.
+> ⚠️ **Erase mode wipes the target disk completely.** Your system disk is detected and locked out of the target list in erase mode, but double-check the drive you select. **Dual-boot mode** instead shrinks your Windows partition on the system disk — Windows files stay intact, but back up anything you care about first either way.
 
 ## How it works
 
 | Step | What happens |
 |------|--------------|
-| 1 | Preflight checks (admin rights, 7-Zip, `mkfs.ext4`/WSL2, space, target is not the system disk) — nothing destructive happens before these pass |
-| 2 | The target is partitioned with diskpart: EFI (FAT32) + Linux root. Hybrid adds a BIOS-boot partition |
+| 1 | Preflight checks (admin rights, 7-Zip, `mkfs.ext4`/WSL2, space, mode-aware target checks) — nothing destructive happens before these pass |
+| 2 | Erase mode: the target is partitioned with diskpart — EFI (FAT32) + Linux root (Hybrid adds a BIOS-boot partition). Dual-boot mode: the Windows partition on the system disk is shrunk and a Linux partition is created in the freed space, sharing the existing EFI system partition |
 | 3 | The ISO's squashfs root filesystem is extracted into a staging tree, kernel + initrd are paired and copied to `/boot` |
 | 4 | System config is generated against a fresh root UUID: fstab, hostname, timezone, keyboard, network, swapfile, first-boot user script |
 | 5 | An ext4 image of the staging tree is built (`mkfs.ext4`) and written raw to the root partition |
@@ -23,8 +23,15 @@ Squashfs-based live images on x86_64:
 - **Ubuntu family** (casper: Ubuntu, Mint, Pop!_OS, Zorin, Elementary…)
 - **Debian-live family** (Debian, Kali, MX…)
 - **Archiso** (Arch, Manjaro)
+- **Fedora live** (`LiveOS/squashfs.img` wrapping an ext4 `rootfs.img`; the nested image is unwrapped automatically)
+- **openSUSE-style live** (`boot/<arch>/root` squashfs) and other layouts found by a generic squashfs search
 
-ISOs without a squashfs rootfs (e.g. Fedora's netinstall-style images) now fail with a clear "unsupported" message instead of a fake success. That constraint is deliberate — copying live-media files to a partition does not produce an installed system.
+ISOs **without** a squashfs rootfs (installer-only images such as netinst/DVD installers) fail with a clear "unsupported" message instead of a fake success. That constraint is deliberate — copying live-media files to a partition does not produce an installed system.
+
+### Install modes
+
+- **Erase whole disk** (default): the target drive is wiped and repartitioned (EFI + Linux root). The Windows system disk is locked out and can never be selected in this mode.
+- **Install alongside Windows (dual-boot)**: on a UEFI/GPT system disk, the Windows partition shrinks by an amount you choose (8 GB minimum; Windows always keeps at least 16 GB) and Linux is installed into the freed space on the shared EFI partition. GRUB gets a "Windows Boot Manager" menu entry; `\EFI\Microsoft` is never modified. BIOS/MBR dual-boot is refused with an explanation — use erase mode with a separate drive for legacy machines.
 
 ## Requirements
 
@@ -55,7 +62,7 @@ Optional but recommended: generate bundled GRUB assets on a Linux machine first 
 
 ### GUI
 
-Run the .exe (it requests elevation), then follow the wizard: ISO → target drive (system disk locked) → boot mode + hostname/username/password/timezone → confirm → install. The log can be saved from the install screen for bug reports.
+Run the .exe (it requests elevation), then follow the wizard: ISO → install mode + target drive → boot mode + hostname/username/password/timezone → confirm → install. The log can be saved from the install screen for bug reports. On the disk step, choose **Erase whole disk** (system disk locked) or **Install alongside Windows** (system disk unlocked, pick the Linux size in GB).
 
 ### CLI
 
@@ -65,9 +72,12 @@ python main.py --cli --iso ubuntu-24.04.iso --disk 1 --boot-mode hybrid ^
     --hostname box1 --username alice --timezone Europe/London ^
     --password-env INSTALLER_PW --assume-yes
 python main.py --cli --dry-run --iso ubuntu-24.04.iso --disk 1 --password-env INSTALLER_PW
+:: Dual-boot alongside Windows (system disk index from --check/listings; UEFI/GPT):
+python main.py --cli --alongside-windows --linux-size-gb 32 --iso fedora.iso --disk 0 ^
+    --hostname box1 --username alice --password-env INSTALLER_PW --assume-yes
 ```
 
-Exit codes: `0` success · `1` install/dependency failure · `2` usage/validation error. `--disk` refers to the Windows disk index printed by the CLI; the system disk is refused. Prefer `--password-env` over `--password` (shell history).
+Exit codes: `0` success · `1` install/dependency failure · `2` usage/validation error. `--disk` refers to the Windows disk index printed by the CLI; the system disk is refused unless `--alongside-windows` is given (which also forces UEFI boot mode). Prefer `--password-env` over `--password` (shell history).
 
 ## Boot modes & Secure Boot
 
@@ -91,7 +101,8 @@ Secure Boot: when the ISO ships a signed shim, it is used. A bundled unsigned GR
 
 - Partitioning is Windows-only (diskpart). Running from source on Linux is supported for development/testing of the filesystem/GRUB stages, not for partitioning real disks.
 - The Windows raw-write paths are isolated behind testable seams but are **not** exercised against real hardware in CI — first real-hardware reports are welcome.
-- Only squashfs-based live ISOs are supported (see above).
+- Only squashfs-based live ISOs are supported (see above); installer-only images without a squashfs rootfs are refused.
+- Dual-boot mode is UEFI/GPT only and shares the Windows EFI System Partition; it is not exercised against real hardware in CI (the diskpart/ESP paths are fake-tested) — back up before using it, and verify Windows still boots afterwards.
 
 ## Development
 

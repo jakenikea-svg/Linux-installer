@@ -10,7 +10,7 @@ def _sparse_iso(tmp_path, name="test.iso", cd001=False, label=b""):
         fh.truncate(101 * 1024 * 1024)
         if cd001:
             fh.seek(32768)
-            fh.write(b"CD001")
+            fh.write(b"\x01CD001")
         if label:
             fh.seek(32808)
             fh.write(label)
@@ -105,3 +105,25 @@ def test_filename_parsing_no_prefix_traps():
     assert parse_name("archlinux-2026.01.01-x86_64.iso").distro_name == "Arch Linux"
     assert parse_name("linux-mint-21.3.iso").distro_name == "Linux Mint"
     assert parse_name("voidlinux-2026-x86_64.iso").distro_name == "Void Linux"
+
+
+def test_validate_requires_pvd_type_byte_before_cd001(tmp_path):
+    # Regression (found by sandbox E2E with a real ISO): the identifier is
+    # CD001 at offset 32769, preceded by the volume-descriptor type byte 0x01
+    # at 32768. A bare CD001 at 32768 (old fake layout) must be rejected.
+    handler = ISOHandler()
+    path = tmp_path / "wrong.iso"
+    with open(path, "wb") as fh:
+        fh.truncate(101 * 1024 * 1024)
+        fh.seek(32768)
+        fh.write(b"CD001")
+    ok, _ = handler.validate_iso(str(path))
+    assert ok is False
+
+    path2 = tmp_path / "wrongtype.iso"
+    with open(path2, "wb") as fh:
+        fh.truncate(101 * 1024 * 1024)
+        fh.seek(32768)
+        fh.write(b"\x02CD001")  # terminator descriptor first: not a PVD
+    ok, _ = handler.validate_iso(str(path2))
+    assert ok is False

@@ -8,6 +8,7 @@ Usage:
     python main.py --cli --iso ubuntu.iso --disk 1 --boot-mode uefi \
         --hostname box1 --username alice --password-env INSTALLER_PW --assume-yes
     python main.py --cli --dry-run ... # validate and print the plan, change nothing
+    python main.py --cli --alongside-windows --linux-size-gb 32 ...  # dual-boot: install alongside Windows
 
 Exit codes: 0 success, 1 install/dependency failure, 2 usage/validation error.
 """
@@ -80,6 +81,7 @@ def check_deps() -> bool:
         "mkfs.ext4": "mkfs.ext4 (e2fsprogs)",
         "wsl": "WSL2 (Windows)",
         "grub-mkimage": "grub-mkimage (asset setup only)",
+        "debugfs": "debugfs (image verification, optional)",
     }
     for key, label in labels.items():
         value = status.get(key)
@@ -151,6 +153,16 @@ def run_cli(args) -> int:
         print("\nERROR: Administrator/root privileges are required.")
         return 1
 
+    dualboot = bool(getattr(args, "alongside_windows", False))
+    if dualboot:
+        if args.linux_size_gb < 8:
+            print("\nERROR: --linux-size-gb must be at least 8.")
+            return 2
+        if args.boot_mode != "uefi":
+            print("  Note: dual-boot (alongside Windows) always uses UEFI boot mode; "
+                  "the requested boot mode is ignored.")
+    boot_mode = "uefi" if dualboot else args.boot_mode
+
     # --- ISO ---
     handler = _make_iso_handler()
     iso_path = args.iso
@@ -173,22 +185,34 @@ def run_cli(args) -> int:
         print("  No drives found.")
         return 1
     for disk in disks:
-        marker = " [SYSTEM DISK - CANNOT SELECT]" if disk.is_system else ""
+        if disk.is_system:
+            marker = " [SYSTEM DISK - dual-boot target]" if dualboot else " [SYSTEM DISK - CANNOT SELECT]"
+        else:
+            marker = ""
         index_label = disk.index if disk.index is not None else "?"
         print(f"  Disk {index_label}: {disk.display_name}{marker}")
 
     target = None
     if args.disk is not None:
-        for disk in disks:
-            if disk.index == args.disk and disk.is_system:
-                print(f"\nERROR: Disk {args.disk} is the system disk and cannot be overwritten.")
+        if dualboot:
+            for disk in disks:
+                if disk.index == args.disk and disk.is_system and disk.index is not None:
+                    target = disk
+            if target is None:
+                print(f"\nERROR: Dual-boot (--alongside-windows) requires the system disk; "
+                      f"disk {args.disk} is not it (or its index is unknown).")
                 return 2
-        for disk in disks:
-            if disk.index == args.disk and disk.is_selectable:
-                target = disk
-        if target is None:
-            print(f"\nERROR: No selectable disk with index {args.disk}.")
-            return 2
+        else:
+            for disk in disks:
+                if disk.index == args.disk and disk.is_system:
+                    print(f"\nERROR: Disk {args.disk} is the system disk and cannot be overwritten.")
+                    return 2
+            for disk in disks:
+                if disk.index == args.disk and disk.is_selectable:
+                    target = disk
+            if target is None:
+                print(f"\nERROR: No selectable disk with index {args.disk}.")
+                return 2
     else:
         while target is None:
             raw = _input("\n  Drive number: ").strip()
@@ -196,6 +220,13 @@ def run_cli(args) -> int:
                 chosen = int(raw)
             except ValueError:
                 print("  Please enter a number from the list above.")
+                continue
+            if dualboot:
+                for disk in disks:
+                    if disk.index == chosen and disk.is_system and disk.index is not None:
+                        target = disk
+                if target is None:
+                    print("  Dual-boot installs alongside Windows: pick the SYSTEM disk's number.")
                 continue
             for disk in disks:
                 if disk.index == chosen and disk.is_system:
@@ -237,9 +268,14 @@ def run_cli(args) -> int:
 
     print(f"\n  ISO:     {os.path.basename(iso_path)}")
     print(f"  Target:  {target.display_name} (Disk {target.index})")
-    print(f"  Boot:    {args.boot_mode}")
+    print(f"  Boot:    {boot_mode}")
     print(f"  Host:    {hostname}  User: {username}  TZ: {timezone}")
-    print("  WARNING: All data on the target disk will be erased!")
+    if dualboot:
+        print(f"  Mode:    Install alongside Windows (Linux partition {args.linux_size_gb} GB, "
+              "taken from the Windows partition)")
+        print("  WARNING: The Windows partition will shrink; Windows files are not erased. Back up first!")
+    else:
+        print("  WARNING: All data on the target disk will be erased!")
 
     if args.dry_run:
         print("\nDry run: no changes made.")
@@ -256,7 +292,9 @@ def run_cli(args) -> int:
     engine = _make_engine(
         iso_path=iso_path,
         target_disk=target,
-        boot_mode=args.boot_mode,
+        boot_mode=boot_mode,
+        install_mode="dualboot" if dualboot else "erase",
+        dualboot_size_mb=args.linux_size_gb * 1024,
         install_config=config,
         callback=lambda phase, progress, msg: print(f"  [{phase.value}] ({progress * 100:.0f}%) {msg}"),
     )
@@ -280,7 +318,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     parser.add_argument("--cli", action="store_true", help="Command-line mode")
     parser.add_argument("--iso", help="Path to the Linux ISO")
-    parser.add_argument("--disk", type=int, help="Target disk index (system disk is refused)")
+    parser.add_argument("--disk", type=int, help="Target disk index (system disk refused unless --alongside-windows)")
+    parser.add_argument("--alongside-windows", action="store_true",
+                        help="Dual-boot: shrink the Windows partition on the system disk and install alongside it (UEFI/GPT)")
+    parser.add_argument("--linux-size-gb", type=int, default=32,
+                        help="Linux partition size for --alongside-windows, in GB (minimum 8)")
     parser.add_argument("--boot-mode", choices=["uefi", "bios", "hybrid"], default="hybrid")
     parser.add_argument("--hostname")
     parser.add_argument("--username")

@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import tools
 from .disk_manager import DiskDevice, DiskFormatter
-from .filesystem import FilesystemInstaller, InstallConfig, dir_size
+from .filesystem import FilesystemInstaller, InstallConfig, dir_size, verify_ext4_image
 from .grub_installer import GrubInstaller
 from .iso_handler import ISOHandler
 from .raw_writer import RawWriteCancelled, WindowsDiskWriter, WindowsVolumeWriter, write_stream
@@ -62,6 +62,8 @@ class InstallEngine:
         install_config: InstallConfig | None = None,
         callback: Callable[[InstallPhase, float, str], None] | None = None,
         *,
+        install_mode: str = "erase",
+        dualboot_size_mb: int = 32 * 1024,
         partitioner=None,
         fs_installer=None,
         grub_factory=None,
@@ -70,15 +72,24 @@ class InstallEngine:
         letter_finder=None,
         partition_offset_finder=None,
         volume_serial_reader=None,
+        image_verifier=None,
+        windows_partition_finder=None,
+        esp_letter_finder=None,
         require_admin: bool = True,
     ):
         self.iso_path = iso_path
         self.target_disk = target_disk
         self.boot_mode = boot_mode
+        # "erase": whole target disk (never the system disk).
+        # "dualboot": shrink the Windows partition on the system disk and
+        # install alongside Windows on the shared ESP (UEFI/GPT only).
+        self.install_mode = install_mode
+        self.dualboot_size_mb = int(dualboot_size_mb)
         self.install_config = install_config or InstallConfig()
         self.callback = callback or (lambda p, pr, m: None)
         self.require_admin = require_admin
 
+        self._partitioner_injected = partitioner is not None
         self._partitioner = partitioner or self._default_partition
         self.fs_installer = fs_installer or FilesystemInstaller(
             callback=self._log, cancelled=lambda: self._cancelled,
@@ -95,6 +106,11 @@ class InstallEngine:
         self._letter_finder = letter_finder or DiskFormatter.find_partition_letters
         self._partition_offset_finder = partition_offset_finder or DiskFormatter.get_partition_offset
         self._volume_serial_reader = volume_serial_reader or DiskFormatter.get_volume_serial
+        self._image_verifier = image_verifier or verify_ext4_image
+        self._windows_partition_finder = (
+            windows_partition_finder or DiskFormatter.get_windows_os_partition
+        )
+        self._esp_letter_finder = esp_letter_finder or DiskFormatter.get_esp_letter
 
         self.iso_handler = ISOHandler(callback=self._log)
         self.iso_info = None
@@ -186,6 +202,12 @@ class InstallEngine:
             if not ok:
                 return self._fail(msg, 0.65)
 
+            # Inspect the image itself before writing a single byte to disk.
+            img_ok, img_msg = self._image_verifier(image_path, self.root_uuid)
+            self._log(img_msg)
+            if not img_ok:
+                return self._fail(img_msg, 0.65)
+
             self._update(InstallPhase.WRITING_DISK, 0.7, "Writing image to disk...")
             ok, msg = self._write_image(image_path)
             if not ok:
@@ -226,16 +248,23 @@ class InstallEngine:
         if self.require_admin and not DiskFormatter.is_admin():
             return False, "Administrator privileges required. Right-click → Run as administrator."
 
-        if self.target_disk.is_system:
-            return False, (
-                "Refusing to install: the selected disk is the system disk "
-                f"({self.target_disk.display_name}). Choose another disk."
-            )
+        if self.install_mode not in ("erase", "dualboot"):
+            return False, f"Unknown install mode {self.install_mode!r}."
         if self.target_disk.index is None:
             return False, (
                 "Refusing to install: this disk's index is unknown, so it "
                 "cannot be partitioned safely. On Windows, install the 'WMI' "
                 "package and retry."
+            )
+        if self.install_mode == "dualboot":
+            ok, msg = self._validate_dualboot()
+            if not ok:
+                return False, msg
+        elif self.target_disk.is_system:
+            return False, (
+                "Refusing to install: the selected disk is the system disk "
+                f"({self.target_disk.display_name}). Choose another disk, "
+                "or use dual-boot mode to install alongside Windows."
             )
         if self.boot_mode not in ("uefi", "bios", "hybrid"):
             return False, f"Unknown boot mode {self.boot_mode!r}."
@@ -253,6 +282,14 @@ class InstallEngine:
                 f"ISO ({self.iso_info.size_gb:.1f} GB) plus extracted system will not fit "
                 f"target disk ({self.target_disk.size_gb:.1f} GB). Use a larger disk (8 GB+ recommended)."
             )
+        if self.install_mode == "dualboot":
+            linux_bytes = self.dualboot_size_mb * 1024 * 1024
+            if linux_bytes < iso_bytes + 2 * 1024**3:
+                return False, (
+                    f"Linux partition ({linux_bytes / 2**30:.1f} GB) is too small for this ISO "
+                    f"({self.iso_info.size_gb:.1f} GB) plus the extracted system. "
+                    "Increase the Linux size."
+                )
 
         # All tools are checked BEFORE anything destructive happens.
         if not tools.find_7z():
@@ -282,6 +319,47 @@ class InstallEngine:
 
         return True, "Validation passed."
 
+    def _validate_dualboot(self) -> tuple[bool, str]:
+        """Preflight for same-disk dual-boot. Everything here is read-only:
+        the Windows partition is only shrunk after every check passes."""
+        if self.boot_mode != "uefi":
+            return False, (
+                "Dual-boot (alongside Windows) requires UEFI boot mode. "
+                "BIOS/MBR dual-boot is not supported — use erase-disk mode "
+                "with a separate drive for legacy machines."
+            )
+        if not self.target_disk.is_system:
+            return False, (
+                "Dual-boot installs Linux alongside Windows on this computer's "
+                "system disk. Select the system disk, or use erase-disk mode "
+                "for other drives."
+            )
+        if self.target_disk.partition_style == "MBR":
+            return False, (
+                "Dual-boot requires a GPT system disk with an EFI System "
+                "Partition. This disk is MBR."
+            )
+        win = self._windows_partition_finder(self.target_disk.index)
+        if not win:
+            return False, (
+                "Could not identify the Windows partition on the system disk, "
+                "so dual-boot is unavailable. Use erase-disk mode with a "
+                "separate drive instead."
+            )
+        _part_no, win_bytes = win
+        linux_bytes = self.dualboot_size_mb * 1024 * 1024
+        if linux_bytes < 8 * 1024**3:
+            return False, "Linux partition must be at least 8 GB for dual-boot."
+        reserve = 16 * 1024**3
+        if win_bytes - linux_bytes < reserve:
+            return False, (
+                f"The Windows partition is {win_bytes / 2**30:.1f} GB; shrinking it by "
+                f"{linux_bytes / 2**30:.1f} GB would leave only "
+                f"{(win_bytes - linux_bytes) / 2**30:.1f} GB for Windows "
+                "(16 GB minimum reserve). Reduce the Linux size."
+            )
+        return True, "Dual-boot validation passed."
+
     def _default_partition(self, disk, boot_mode, config, log_cb) -> tuple[bool, str]:
         if boot_mode == "uefi":
             script = DiskFormatter.create_diskpart_script_uefi(disk.index, efi_mb=config.efi_size_mb)
@@ -291,7 +369,81 @@ class InstallEngine:
             script = DiskFormatter.create_diskpart_script_hybrid(disk.index, efi_mb=config.efi_size_mb)
         return DiskFormatter.run_diskpart(script, callback=log_cb)
 
+    def _partition_dualboot(self) -> tuple[bool, str]:
+        """Shrink the Windows partition and create the Linux partition in the
+        freed space. The shared ESP is located but never reformatted, and
+        the new root partition is identified by its *new* drive letter
+        (diffed against the pre-partitioning letter set) before anything
+        is written."""
+        idx = self.target_disk.index
+        win = self._windows_partition_finder(idx)
+        if not win:
+            return False, "Windows partition could not be identified; dual-boot aborted."
+        part_no, _win_bytes = win
+        try:
+            before = set(self._letter_finder(idx))
+        except Exception:  # noqa: BLE001 - diff simply starts empty
+            before = set()
+
+        self._log(
+            f"Shrinking Windows partition #{part_no} by {self.dualboot_size_mb} MB "
+            "for Linux (Windows files are not touched)..."
+        )
+        if self._partitioner_injected:
+            ok, output = self._partitioner(
+                self.target_disk, "uefi", self.install_config, self._log,
+            )
+        else:
+            script = DiskFormatter.create_diskpart_script_dualboot(
+                idx, part_no, self.dualboot_size_mb,
+            )
+            ok, output = DiskFormatter.run_diskpart(script, callback=self._log)
+        if not ok:
+            return False, (
+                f"Dual-boot partitioning failed: {str(output)[:300]} "
+                "If the shrink step failed, Windows is unchanged. Check Disk "
+                "Management before retrying."
+            )
+
+        try:
+            esp_letter = self._esp_letter_finder(idx)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Could not locate the EFI System Partition: {exc}"
+        if not esp_letter:
+            return False, (
+                "No EFI System Partition found on the system disk; dual-boot "
+                "aborted before writing Linux."
+            )
+
+        try:
+            after = self._letter_finder(idx)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Linux partition created, but drive letters could not be read: {exc}"
+        new_letters = [letter for letter in after if letter not in before]
+        if not new_letters:
+            return False, (
+                "Linux partition created, but Windows did not assign it a drive "
+                "letter; aborting before writing Linux (the new partition is "
+                "empty, Windows is untouched beyond the shrink)."
+            )
+        self._root_letter = new_letters[-1]
+        self._efi_letter = esp_letter
+        self._log(
+            f"Shared EFI partition: {self._efi_letter} | "
+            f"New Linux partition: {self._root_letter}"
+        )
+        try:
+            self._efi_uuid = DiskFormatter.format_fat_serial(
+                self._volume_serial_reader(self._efi_letter)
+            )
+        except Exception:  # noqa: BLE001 - fstab EFI entry is optional
+            self._efi_uuid = None
+            self._log("Warning: could not read EFI volume serial; fstab will omit the EFI entry.")
+        return True, "Windows partition shrunk; Linux partition created."
+
     def _partition(self) -> tuple[bool, str]:
+        if self.install_mode == "dualboot":
+            return self._partition_dualboot()
         self._log(f"Partitioning disk index {self.target_disk.index}...")
         self._log("WARNING: All data on this disk will be erased!")
         ok, output = self._partitioner(
@@ -333,6 +485,10 @@ class InstallEngine:
         return path
 
     def _image_size_bytes(self) -> int:
+        if self.install_mode == "dualboot":
+            # The shrunk partition can be a few MB smaller than requested
+            # (alignment); stay 8 MB under so the image always fits inside.
+            return max(0, self.dualboot_size_mb * 1024 * 1024 - 8 * 1024 * 1024)
         # Reserve whatever the non-root partitions take in this layout
         # (BIOS boot is a fixed 512 MB in the diskpart script; Hybrid adds
         # the 16 MB BIOS-boot partition), regardless of efi_size_mb.
@@ -389,6 +545,7 @@ class InstallEngine:
                 staging_dir, efi_mount, self.root_uuid,
                 disk_writer=disk_writer,
                 bios_offset=self._bios_offset or 512,
+                dualboot=self.install_mode == "dualboot",
             )
         finally:
             if disk_writer is not None:
@@ -409,6 +566,17 @@ class InstallEngine:
         # In BIOS-only mode there is no ESP binary by design; boot.img/core.img
         # were written to the disk sectors during the GRUB phase and the
         # grub.cfg/kernel checks below cover the rest.
+
+        if self.install_mode == "dualboot":
+            # The ESP must still be Windows' ESP, not some other partition:
+            # bootmgfw.efi surviving there is the canary.
+            win_boot = Path(efi_mount) / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi"
+            if not win_boot.is_file():
+                issues.append(
+                    "Windows boot manager not found on the shared ESP "
+                    "(EFI/Microsoft/Boot/bootmgfw.efi) — Windows may not "
+                    "appear in the boot menu"
+                )
 
         cfg_path = Path(efi_mount) / "grub" / "grub.cfg"
         if not cfg_path.is_file():

@@ -1,3 +1,4 @@
+import json as _json
 import subprocess
 from types import SimpleNamespace
 
@@ -141,3 +142,92 @@ def test_run_diskpart_timeout_cleans_up(monkeypatch, tmp_path):
     assert ok is False
     assert "timed out" in msg
     assert not disk_manager.os.path.exists(seen["path"])
+
+
+# --- Linux lsblk detection -----------------------------------------------------
+
+
+def _lsblk_payload():
+    return {
+        "blockdevices": [
+            {
+                "name": "sda", "type": "disk", "size": "256060514304",
+                "model": "NVME 970", "serial": "S4EWNF0", "tran": "nvme",
+                "fstype": None,
+                "children": [
+                    {"name": "sda1", "type": "part", "size": "512M", "fstype": "vfat",
+                     "mountpoints": ["/boot/efi"]},
+                    {"name": "sda2", "type": "part", "size": "255G", "fstype": "ext4",
+                     "mountpoints": ["/"]},
+                ],
+            },
+            {
+                "name": "sdb", "type": "disk", "size": "32001574400",
+                "model": "USB Flash Disk", "serial": "USB123", "tran": "usb",
+                "fstype": None,
+                "children": [
+                    {"name": "sdb1", "type": "part", "size": "32001573376", "fstype": "vfat",
+                     "mountpoints": ["/media/user/STICK"]},
+                ],
+            },
+        ]
+    }
+
+
+def test_lsblk_detection_marks_system_disk(monkeypatch):
+    monkeypatch.setattr(disk_manager.shutil, "which", lambda name: "/usr/bin/lsblk" if name == "lsblk" else None)
+    monkeypatch.setattr(
+        disk_manager.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=_json.dumps(_lsblk_payload()), stderr=""),
+    )
+    devices = DiskDetector()._detect_lsblk()
+    by_name = {d.device_id: d for d in devices}
+    assert set(by_name) == {"/dev/sda", "/dev/sdb"}
+    assert by_name["/dev/sda"].is_system is True
+    usb = by_name["/dev/sdb"]
+    assert usb.is_system is False
+    assert usb.is_removable is True
+    assert usb.media_type == "USB Flash"
+    assert usb.index is None  # Linux: never invented, engine refuses it
+    assert usb.size_bytes == 32001574400
+    assert usb.serial == "USB123"
+
+
+def test_lsblk_failure_falls_back_to_psutil(monkeypatch):
+    monkeypatch.setattr(disk_manager.shutil, "which", lambda name: "/usr/bin/lsblk")
+    monkeypatch.setattr(
+        disk_manager.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="boom"),
+    )
+    part = SimpleNamespace(device="/dev/sdb1", mountpoint="/media/usb", fstype="vfat")
+    monkeypatch.setattr(disk_manager.psutil, "disk_partitions", lambda all=True: [part])
+    monkeypatch.setattr(
+        disk_manager.psutil, "disk_usage",
+        lambda mp: SimpleNamespace(total=32 * 1024**3),
+    )
+    devices = DiskDetector()._detect_lsblk()
+    assert devices and devices[0].device_id == "/dev/sdb1"
+
+
+def test_dualboot_script_shrinks_windows_without_cleaning():
+    from src.core.disk_manager import DiskFormatter
+
+    script = DiskFormatter.create_diskpart_script_dualboot(0, 3, 32768)
+    assert "clean" not in script
+    assert "convert" not in script
+    assert "select disk 0" in script
+    assert "select partition 3" in script
+    assert "shrink desired=32768" in script
+    assert "create partition primary size=32768" in script
+    assert DiskFormatter.LINUX_FS_GUID in script
+    assert "assign" in script
+
+
+def test_dualboot_script_uses_requested_size_and_guid():
+    from src.core.disk_manager import DiskFormatter
+
+    script = DiskFormatter.create_diskpart_script_dualboot(1, 4, 16384)
+    assert "select disk 1" in script
+    assert "select partition 4" in script
+    assert "shrink desired=16384" in script
+    assert "set id=0FC63DAF-8483-4772-8E79-3D69D8477DE4" in script

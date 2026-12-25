@@ -1,0 +1,55 @@
+name: Build and publish Windows .exe
+
+# Builds dist\LinuxOSInstaller.exe on Windows and publishes it as the asset
+# of the rolling "latest" GitHub Release:
+#   https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest
+# The binary is deliberately NOT committed to git.
+#
+# Triggers: manual dispatch, or pushing a change to this workflow file
+# itself (workflow_dispatch only works from the default branch, so the
+# push trigger is what makes rebuilds work from any branch).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-exe.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Download code
+        uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements-build.txt
+
+      - name: Build .exe
+        run: python build.py --onefile
+
+      - name: Publish .exe to the rolling "latest" release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest dist/LinuxOSInstaller.exe \
+            --title "Linux OS Installer — latest Windows build" \
+            --notes "Rolling build of LinuxOSInstaller.exe (self-contained Windows x86_64 exe), built by CI from commit $GITHUB_SHA on branch $GITHUB_REF_NAME. Run on Windows as Administrator with 7-Zip installed. Unsigned build: Windows SmartScreen may warn — choose More info -> Run anyway." \
+            --target "$GITHUB_REF_NAME"
+          echo "Published LinuxOSInstaller.exe to the 'latest' release:"
+          sha256sum dist/LinuxOSInstaller.exe
+
+# Rebuild triggered for the dual-boot feature pass.
+
+# Rebuild triggered for the sandbox-E2E bugfix pass.

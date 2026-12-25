@@ -15,6 +15,7 @@ copying live-media contents and calling it an install.
 """
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -60,8 +61,20 @@ class InstallConfig:
 
 _KERNEL_NAMES = {"vmlinuz", "vmlinuz.efi", "vmlinuz-linux", "linux"}
 _INITRD_NAMES = {"initrd", "initrd.img", "initramfs-linux.img", "initrd.gz"}
+# Numbered variants used by Fedora-style layouts (vmlinuz0 / initrd0.img).
+# Deliberately strict: "vmlinuz.old" must NOT match.
+_KERNEL_RE = re.compile(r"vmlinuz\d*(\.efi)?")
+_INITRD_RE = re.compile(r"(initrd|initramfs)\d*(\.img|\.gz|\.xz|\.lz4)?")
 _SQUASHFS_NAMES = ["filesystem.squashfs", "livefilesystem.squashfs",
-                   "rootfs.squashfs", "system.squashfs"]
+                   "rootfs.squashfs", "system.squashfs", "squashfs.img"]
+
+
+def _is_kernel_name(name: str) -> bool:
+    return name in _KERNEL_NAMES or _KERNEL_RE.fullmatch(name) is not None
+
+
+def _is_initrd_name(name: str) -> bool:
+    return name in _INITRD_NAMES or _INITRD_RE.fullmatch(name) is not None
 
 
 def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, label: str) -> str:
@@ -81,6 +94,42 @@ def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, l
         f"-d \"$work/stage\" \"$work/root.img\" {int(blocks)}; "
         f"cp -a \"$work/root.img\" {shlex.quote(image_wsl)}"
     )
+
+
+def verify_ext4_image(image_path: str, root_uuid: str) -> tuple[bool, str]:
+    """Inspect a built ext4 image (via debugfs) before it is written to disk.
+
+    Checks that /etc/fstab references the expected root UUID and that the
+    kernel and GRUB config are present inside the image. When debugfs is
+    unavailable the check is skipped (reported, not silent) and the caller
+    proceeds — the engine still verifies the target side afterwards.
+    """
+    debugfs = tools.find_debugfs()
+    if not debugfs:
+        return True, "debugfs not available; image inspection skipped."
+    if not os.path.isfile(image_path):
+        return False, f"Image not found: {image_path}"
+
+    def _debugfs(command: str) -> tuple[int, str]:
+        try:
+            result = subprocess.run(
+                [debugfs, "-R", command, image_path],
+                capture_output=True, text=True, timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return -1, str(exc)
+        return result.returncode, result.stdout or ""
+
+    rc, fstab = _debugfs("cat /etc/fstab")
+    if rc != 0 or root_uuid not in fstab:
+        return False, f"Image verification failed: /etc/fstab does not reference UUID {root_uuid}."
+
+    for required in ("/boot/vmlinuz", "/boot/grub/grub.cfg"):
+        rc, out = _debugfs(f"stat {required}")
+        if rc != 0 or "Inode:" not in out:
+            return False, f"Image verification failed: {required} missing from the image."
+
+    return True, "Image verified (fstab UUID, kernel and grub.cfg present)."
 
 
 def dir_size(path: str) -> int:
@@ -122,6 +171,10 @@ class FilesystemInstaller:
             return "casper"
         if os.path.isdir(os.path.join(iso_root, "live")):
             return "live"
+        if os.path.isdir(os.path.join(iso_root, "LiveOS")) or os.path.isdir(
+            os.path.join(iso_root, "liveos")
+        ):
+            return "fedora"
         if os.path.isfile(os.path.join(iso_root, "isolinux", "vmlinuz")):
             return "anaconda"
         if os.path.isdir(os.path.join(iso_root, "arch")):
@@ -134,15 +187,21 @@ class FilesystemInstaller:
 
     def find_squashfs(self, iso_root: str, distro_type: str) -> str | None:
         """Find the squashfs rootfs; distro-specific directories win over
-        a stray squashfs sitting in the ISO root."""
+        a stray squashfs sitting in the ISO root. Falls back to a bounded
+        deep search of the whole extracted tree so less common live layouts
+        (derivatives with renamed directories) are still found."""
         by_type = {
             "casper": [os.path.join(iso_root, "casper"), os.path.join(iso_root, "live")],
             "live": [os.path.join(iso_root, "live"), os.path.join(iso_root, "casper")],
             "archiso": [os.path.join(iso_root, "arch", "x86_64"), os.path.join(iso_root, "arch")],
+            "fedora": [os.path.join(iso_root, "LiveOS"), os.path.join(iso_root, "liveos")],
+            "suse": [os.path.join(iso_root, "boot", "x86_64"), os.path.join(iso_root, "boot")],
         }
         names = list(_SQUASHFS_NAMES)
         if distro_type == "archiso":
             names += ["airootfs.squashfs", "root-image.squashfs"]
+        if distro_type == "suse":
+            names += ["root"]  # openSUSE live: boot/<arch>/root is the squashfs
 
         for directory in by_type.get(distro_type, []) + [iso_root]:
             if not os.path.isdir(directory):
@@ -154,6 +213,26 @@ class FilesystemInstaller:
             for entry in sorted(os.listdir(directory)):
                 if entry.endswith(".squashfs"):
                     return os.path.join(directory, entry)
+
+        # Generic deep fallback (bounded depth, deterministic ranking:
+        # known live-media directory names first, then shallowest path).
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(iso_root):
+            depth = os.path.relpath(dirpath, iso_root).count(os.sep)
+            if depth > 4:
+                dirnames[:] = []
+                continue
+            for name in filenames:
+                if name in _SQUASHFS_NAMES or name.endswith(".squashfs"):
+                    candidates.append(os.path.join(dirpath, name))
+
+        def _rank(path: str):
+            parts = os.path.relpath(path, iso_root).split(os.sep)
+            known = any(p.lower() in {"casper", "live", "liveos", "arch", "boot"} for p in parts)
+            return (0 if known else 1, len(parts), path)
+
+        if candidates:
+            return sorted(candidates, key=_rank)[0]
         return None
 
     _find_squashfs = find_squashfs
@@ -169,9 +248,9 @@ class FilesystemInstaller:
             dirnames.sort()
             for name in sorted(filenames):
                 path = os.path.join(dirpath, name)
-                if name in _KERNEL_NAMES:
+                if _is_kernel_name(name):
                     kernels.append(path)
-                elif name in _INITRD_NAMES:
+                elif _is_initrd_name(name):
                     initrds.append(path)
         if not kernels or not initrds:
             return (kernels[0] if kernels else None, initrds[0] if initrds else None)
@@ -201,6 +280,100 @@ class FilesystemInstaller:
             return False, f"7-Zip extraction failed for {os.path.basename(artifact)}: {detail}"
         return True, ""
 
+    def _extract_ext4_image(self, seven_zip: str, image_path: str, staging_dir: str) -> bool:
+        """Extract an ext4 filesystem image (e.g. Fedora's rootfs.img) into
+        the staging tree. debugfs ``rdump`` preserves symlinks/modes
+        faithfully, so it is tried first; 7-Zip (which can read ext*
+        images) is the fallback. Success means an ``etc/`` tree appeared."""
+        debugfs = tools.find_debugfs()
+        if debugfs:
+            try:
+                subprocess.run(
+                    [debugfs, "-R", f"rdump / {staging_dir}", image_path],
+                    capture_output=True, text=True, timeout=3600,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if os.path.isdir(os.path.join(staging_dir, "etc")):
+                return True
+        # 7-Zip exits nonzero when it skips absolute symlinks even though
+        # the tree itself extracted fine; judge success by the result.
+        self._run_7z(seven_zip, image_path, staging_dir)
+        return os.path.isdir(os.path.join(staging_dir, "etc"))
+
+    def _extract_squashfs(self, seven_zip: str, squashfs_path: str, dest_dir: str) -> bool:
+        """Extract a squashfs into dest_dir. unsquashfs is preferred (it
+        preserves absolute symlinks, devices and xattrs); 7-Zip is the
+        fallback — modern 7-Zip refuses absolute symlinks and exits
+        nonzero while still extracting the rest of the tree, so success
+        is judged by the presence of rootfs markers, not the exit code."""
+        def _has_marker() -> bool:
+            return (
+                os.path.isfile(os.path.join(dest_dir, "rootfs.img"))
+                or os.path.isdir(os.path.join(dest_dir, "etc"))
+            )
+
+        unsquashfs = tools.find_unsquashfs()
+        if unsquashfs:
+            try:
+                result = subprocess.run(
+                    [unsquashfs, "-f", "-d", dest_dir, squashfs_path],
+                    capture_output=True, text=True, timeout=3600,
+                )
+                if result.returncode == 0 and _has_marker():
+                    return True
+                self._log("unsquashfs failed; falling back to 7-Zip.")
+            except (OSError, subprocess.TimeoutExpired):
+                self._log("unsquashfs could not run; falling back to 7-Zip.")
+        ok, _msg = self._run_7z(seven_zip, squashfs_path, dest_dir)
+        if _has_marker():
+            if not ok:
+                self._log(
+                    "Warning: 7-Zip reported errors (it skips absolute symlinks); "
+                    "the tree was extracted, but dangling absolute links may be missing."
+                )
+            return True
+        return False
+
+    def _extract_squashfs_tree(
+        self, seven_zip: str, squashfs_path: str, staging_dir: str
+    ) -> tuple[bool, str]:
+        """Extract a squashfs rootfs into the staging tree.
+
+        Most layouts unpack directly to a directory tree. Fedora-style
+        images wrap an ext4 ``rootfs.img`` inside the squashfs; that image
+        is extracted instead so no wrapper artifacts reach the staging tree.
+        """
+        tmp = tempfile.mkdtemp(prefix="linuxinst_sq_")
+        try:
+            if not self._extract_squashfs(seven_zip, squashfs_path, tmp):
+                return False, (
+                    f"Extracting {os.path.basename(squashfs_path)} produced no usable "
+                    "root filesystem (7-Zip failed; unsquashfs not available or also failed)."
+                )
+            nested = os.path.join(tmp, "rootfs.img")
+            if os.path.isfile(nested):
+                self._log("Nested rootfs.img found inside the squashfs; extracting it...")
+                if self._extract_ext4_image(seven_zip, nested, staging_dir):
+                    return True, ""
+                return False, (
+                    "Found a nested ext4 rootfs image (rootfs.img) inside the "
+                    "squashfs but could not extract it (needs debugfs/e2fsprogs "
+                    "or a 7-Zip with ext support)."
+                )
+            for entry in os.listdir(tmp):
+                src = os.path.join(tmp, entry)
+                dst = os.path.join(staging_dir, entry)
+                if os.path.lexists(dst):
+                    if os.path.isdir(dst) and not os.path.islink(dst):
+                        shutil.rmtree(dst, ignore_errors=True)
+                    else:
+                        os.remove(dst)
+                shutil.move(src, dst)
+            return True, ""
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def assemble_rootfs(
         self,
         iso_path: str,
@@ -222,8 +395,13 @@ class FilesystemInstaller:
         try:
             self._log("Extracting ISO contents...")
             ok, msg = self._run_7z(seven_zip, iso_path, iso_temp)
-            if not ok:
+            if not ok and not self.find_squashfs(iso_temp, "generic"):
                 return False, msg, "generic"
+            if not ok:
+                self._log(
+                    "Warning: 7-Zip reported errors extracting the ISO; continuing "
+                    "because a root filesystem image was found."
+                )
 
             distro_type = self.detect_distro_type(iso_temp)
             self._log(f"Detected distro type: {distro_type}")
@@ -239,7 +417,7 @@ class FilesystemInstaller:
             if self._check_cancelled():
                 return False, "Cancelled.", distro_type
             self._log(f"Extracting root filesystem from {os.path.basename(squashfs_path)}...")
-            ok, msg = self._run_7z(seven_zip, squashfs_path, staging_dir)
+            ok, msg = self._extract_squashfs_tree(seven_zip, squashfs_path, staging_dir)
             if not ok:
                 return False, msg, distro_type
             if progress_callback:
@@ -253,25 +431,47 @@ class FilesystemInstaller:
             shutil.rmtree(iso_temp, ignore_errors=True)
 
     def setup_kernel(self, iso_root: str, staging_dir: str, distro_type: str) -> tuple[bool, str]:
+        # (kernel candidates, initrd candidates) per layout, in preference order.
         known = {
-            "casper": (("casper", "vmlinuz"), ("casper", "vmlinuz.efi"), ("casper", "initrd")),
-            "live": (("live", "vmlinuz"), ("live", "initrd.img")),
-            "anaconda": (("isolinux", "vmlinuz"), ("isolinux", "initrd.img")),
-            "archiso": (("arch", "boot", "x86_64", "vmlinuz-linux"), ("arch", "boot", "x86_64", "initramfs-linux.img")),
-            "suse": (("boot", "x86_64", "loader", "linux"), ("boot", "x86_64", "loader", "initrd")),
+            "casper": (
+                (("casper", "vmlinuz"), ("casper", "vmlinuz.efi")),
+                (("casper", "initrd"),),
+            ),
+            "live": (
+                (("live", "vmlinuz"),),
+                (("live", "initrd.img"),),
+            ),
+            "fedora": (
+                (("LiveOS", "vmlinuz0"), ("syslinux", "vmlinuz"), ("isolinux", "vmlinuz"), ("LiveOS", "vmlinuz")),
+                (("LiveOS", "initrd0.img"), ("syslinux", "initrd.img"), ("isolinux", "initrd.img"), ("LiveOS", "initrd.img")),
+            ),
+            "anaconda": (
+                (("isolinux", "vmlinuz"),),
+                (("isolinux", "initrd.img"),),
+            ),
+            "archiso": (
+                (("arch", "boot", "x86_64", "vmlinuz-linux"),),
+                (("arch", "boot", "x86_64", "initramfs-linux.img"),),
+            ),
+            "suse": (
+                (("boot", "x86_64", "loader", "linux"),),
+                (("boot", "x86_64", "loader", "initrd"),),
+            ),
         }
         kernel_src = initrd_src = None
         spec = known.get(distro_type)
         if spec:
-            *kernel_candidates, initrd_rel = spec
+            kernel_candidates, initrd_candidates = spec
             for rel in kernel_candidates:
                 candidate = os.path.join(iso_root, *rel)
                 if os.path.isfile(candidate):
                     kernel_src = candidate
                     break
-            candidate = os.path.join(iso_root, *initrd_rel)
-            if os.path.isfile(candidate):
-                initrd_src = candidate
+            for rel in initrd_candidates:
+                candidate = os.path.join(iso_root, *rel)
+                if os.path.isfile(candidate):
+                    initrd_src = candidate
+                    break
         if not kernel_src or not initrd_src:
             kernel_src, initrd_src = self.find_kernel_initrd(iso_root)
 

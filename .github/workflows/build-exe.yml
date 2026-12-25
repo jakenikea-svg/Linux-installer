@@ -1,13 +1,14 @@
-name: Build and commit Windows .exe
+name: Build and publish Windows .exe
 
-# Manual trigger only: builds dist\LinuxOSInstaller.exe on Windows and
-# commits it back to the branch so the .exe lives in the repository.
-# Run it from the Actions tab ("Build and commit Windows .exe" -> Run workflow)
-# or with: gh workflow run build-exe.yml --ref <branch>
-
+# Builds dist\LinuxOSInstaller.exe on Windows and publishes it as the asset
+# of the rolling "latest" GitHub Release:
+#   https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest
+# The binary is deliberately NOT committed to git.
+#
 # Triggers: manual dispatch, or pushing a change to this workflow file
 # itself (workflow_dispatch only works from the default branch, so the
-# push trigger is what makes one-click rebuilds work from any branch).
+# push trigger is what makes rebuilds work from any branch).
+
 on:
   workflow_dispatch:
   push:
@@ -36,16 +37,15 @@ jobs:
       - name: Build .exe
         run: python build.py --onefile
 
-      - name: Commit .exe to the branch
+      - name: Publish .exe to the rolling "latest" release
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898267+github-actions[bot]@users.noreply.github.com"
-          git add -f dist/LinuxOSInstaller.exe
-          if git diff --cached --quiet; then
-            echo "Built .exe is identical to the committed one; nothing to commit."
-            exit 0
-          fi
-          git commit -m "chore: built LinuxOSInstaller.exe (Windows)"
-          git push
-          echo "Committed dist/LinuxOSInstaller.exe to the branch."
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest dist/LinuxOSInstaller.exe \
+            --title "Linux OS Installer — latest Windows build" \
+            --notes "Rolling build of LinuxOSInstaller.exe (self-contained Windows x86_64 exe), built by CI from commit $GITHUB_SHA on branch $GITHUB_REF_NAME. Run on Windows as Administrator with 7-Zip installed. Unsigned build: Windows SmartScreen may warn — choose More info -> Run anyway." \
+            --target "$GITHUB_REF_NAME"
+          echo "Published LinuxOSInstaller.exe to the 'latest' release:"
+          sha256sum dist/LinuxOSInstaller.exe

@@ -391,6 +391,11 @@ def test_setup_kernel_fedora_pair(installer, tmp_path):
 def _fake_7z_fedora(calls):
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
+        if "unsquashfs" in str(cmd[0]):
+            dest = cmd[cmd.index("-d") + 1]
+            with open(os.path.join(dest, "rootfs.img"), "wb") as fh:
+                fh.write(b"EXT4IMG")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "debugfs" in str(cmd[0]):
             return SimpleNamespace(returncode=1, stdout="", stderr="not a real ext4 image")
         target = cmd[2]

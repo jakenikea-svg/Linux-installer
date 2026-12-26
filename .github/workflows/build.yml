@@ -116,8 +116,12 @@ jobs:
       - name: Smoke-test the exe (--version must exit 0)
         shell: pwsh
         run: |
-          & .\dist\LinuxOSInstaller.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "exe --version failed with exit code $LASTEXITCODE" }
+          # The exe is a windowed (GUI-subsystem) PyInstaller app: calling
+          # it directly returns immediately without setting $LASTEXITCODE.
+          # Start-Process -Wait gives us the real exit code.
+          $p = Start-Process -FilePath .\dist\LinuxOSInstaller.exe `
+            -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "exe --version failed with exit code $($p.ExitCode)" }
 
       - name: Upload .exe
         uses: actions/upload-artifact@v4

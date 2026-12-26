@@ -2,7 +2,7 @@ import io
 
 import pytest
 
-from src.core.raw_writer import FileRawWriter, RawWriteCancelled, write_stream
+from src.core.raw_writer import FileRawReader, FileRawWriter, RawWriteCancelled, write_stream
 
 
 def test_write_at_preserves_surrounding_bytes(tmp_path):
@@ -48,3 +48,18 @@ def test_write_at_beyond_eof_extends_file(tmp_path):
     with FileRawWriter(str(target)) as writer:
         writer.write_at(4096, b"boot")
     assert target.stat().st_size == 4100
+
+
+def test_write_stream_short_stream_raises(tmp_path):
+    target = tmp_path / "out.img"
+    with FileRawWriter(str(target)) as writer:
+        with pytest.raises(OSError, match="Short raw write"):
+            write_stream(writer, 0, io.BytesIO(b"x" * 10), 100)
+
+
+def test_file_raw_reader_reads_at_offset(tmp_path):
+    target = tmp_path / "disk.img"
+    target.write_bytes(b"A" * 100 + b"hello" + b"B" * 100)
+    with FileRawReader(str(target)) as reader:
+        assert reader.read_at(100, 5) == b"hello"
+        assert reader.read_at(0, 3) == b"AAA"

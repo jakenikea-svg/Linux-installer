@@ -29,9 +29,7 @@ ASSETS = PROJECT / "assets"
 sys.path.insert(0, str(PROJECT))
 APP_VERSION = "2.0.0"
 try:
-    import main as _main_entry
-
-    APP_VERSION = _main_entry.__version__
+    from src import __version__ as APP_VERSION
 except Exception:  # noqa: BLE001 - build must not fail on version lookup
     pass
 
@@ -48,7 +46,7 @@ def clean():
     print("Done.")
 
 
-def build(onefile=False, console=False):
+def build(onefile=False, console=False, require_grub_assets=False):
     print(f"Building {APP_NAME} v{APP_VERSION}...")
     ASSETS.mkdir(parents=True, exist_ok=True)
 
@@ -65,6 +63,10 @@ def build(onefile=False, console=False):
         cmd.append("--uac-admin")
 
     grub_efi = ASSETS / "grub" / "grubx64.efi"
+    if require_grub_assets and not grub_efi.is_file():
+        print("\nBUILD FAILED: --require-grub-assets set but assets/grub/grubx64.efi is missing.")
+        print("Generate assets on Linux first: python setup_grub_assets.py")
+        sys.exit(2)
     if ASSETS.exists() and any(ASSETS.iterdir()):
         separator = os.pathsep  # ';' on Windows, ':' on POSIX
         cmd.extend(["--add-data", f"{ASSETS}{separator}assets"])
@@ -104,9 +106,16 @@ if __name__ == "__main__":
     parser.add_argument("--onefile", action="store_true", help="Single-file build")
     parser.add_argument("--console", action="store_true", help="Keep console instead of --windowed")
     parser.add_argument("--clean", action="store_true", help="Remove build artifacts and exit")
+    parser.add_argument(
+        "--require-grub-assets", action="store_true",
+        help="Fail the build unless bundled GRUB assets exist (release builds)",
+    )
     args = parser.parse_args()
 
     if args.clean:
         clean()
     else:
-        build(onefile=args.onefile, console=args.console)
+        build(
+            onefile=args.onefile, console=args.console,
+            require_grub_assets=args.require_grub_assets,
+        )

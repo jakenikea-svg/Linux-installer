@@ -21,7 +21,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install pytest ruff psutil ttkbootstrap
+        run: pip install -e ".[dev]"
 
       - name: Lint
         run: ruff check .
@@ -31,11 +31,65 @@ jobs:
           if command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run -a python -m pytest -q
           else
-            python -m pytest -q
+            echo "::error::xvfb-run not available — GUI smoke test would be skipped"
+            exit 1
           fi
 
+  test-windows:
+    # The destructive paths are Windows-only (WMI, diskpart, ctypes raw
+    # writers). They must execute somewhere: this job runs the suite with
+    # fakes on a Windows runner instead of only building the exe blind.
+    runs-on: windows-latest
+    steps:
+      - name: Download code
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Test (Windows, fakes at every destructive seam)
+        run: python -m pytest -q
+
+  grub-assets:
+    # GRUB assets are generated binaries (git-ignored). Build them where
+    # grub-mkimage exists (Linux), then hand the artifact to the Windows
+    # build job — otherwise the shipped exe silently has no bootloader.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download code
+        uses: actions/checkout@v4
+
+      - name: Install GRUB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y grub-efi-amd64-bin grub-pc-bin
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Generate GRUB assets
+        run: |
+          python setup_grub_assets.py
+          test -f assets/grub/grubx64.efi
+          test -f assets/grub/i386-pc/boot.img
+          test -f assets/grub/i386-pc/core.img
+
+      - name: Upload GRUB assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: grub-assets
+          path: assets/grub
+          retention-days: 7
+
   build:
-    needs: test
+    needs: [test, test-windows, grub-assets]
     runs-on: windows-latest
 
     steps:
@@ -50,8 +104,24 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-build.txt
 
+      - name: Download GRUB assets
+        uses: actions/download-artifact@v4
+        with:
+          name: grub-assets
+          path: assets/grub
+
       - name: Build .exe
-        run: python build.py --onefile
+        run: python build.py --onefile --require-grub-assets
+
+      - name: Smoke-test the exe (--version must exit 0)
+        shell: pwsh
+        run: |
+          # The exe is a windowed (GUI-subsystem) PyInstaller app: calling
+          # it directly returns immediately without setting $LASTEXITCODE.
+          # Start-Process -Wait gives us the real exit code.
+          $p = Start-Process -FilePath .\dist\LinuxOSInstaller.exe `
+            -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "exe --version failed with exit code $($p.ExitCode)" }
 
       - name: Upload .exe
         uses: actions/upload-artifact@v4

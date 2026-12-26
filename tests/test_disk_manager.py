@@ -141,3 +141,62 @@ def test_run_diskpart_timeout_cleans_up(monkeypatch, tmp_path):
     assert ok is False
     assert "timed out" in msg
     assert not disk_manager.os.path.exists(seen["path"])
+
+
+def test_mark_system_disks_unknown_locks_all_fail_closed():
+    disks = [make_disk(0), make_disk(1)]
+    DiskDetector._mark_system_disks(disks, None, unknown_is_locked=True)
+    assert all(d.system_detection_unknown for d in disks)
+    assert DiskDetector.selectable(disks) == []
+
+
+def test_system_disk_index_finds_gpt_system_partition():
+    parts = [
+        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #0"),
+        SimpleNamespace(BootPartition=False, Type="GPT: System", DiskIndex=2, DeviceID="Disk #2, Partition #0"),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: [],
+    )
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") == 2
+
+
+def test_system_disk_index_finds_disk_via_system_drive():
+    parts = [
+        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=3, DeviceID="Disk #3, Partition #2"),
+    ]
+    links = [
+        SimpleNamespace(
+            Antecedent='Win32_DiskPartition.DeviceID="Disk #3, Partition #2"',
+            Dependent='Win32_LogicalDisk.DeviceID="C:"',
+        ),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: links,
+    )
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") == 3
+
+
+def test_system_disk_index_none_when_nothing_identifies_it():
+    parts = [
+        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #0"),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: [],
+    )
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") is None
+
+
+def test_rematch_by_serial_and_by_index_model_size():
+    target = make_disk(1)
+    target.serial = "ABC123"
+    same_serial = make_disk(7)
+    same_serial.serial = "abc123"
+    assert DiskDetector.rematch([make_disk(1), same_serial], target) is same_serial
+
+    target2 = make_disk(1)
+    assert DiskDetector.rematch([make_disk(2), make_disk(1)], target2).index == 1
+    assert DiskDetector.rematch([make_disk(2)], target2) is None

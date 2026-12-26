@@ -14,9 +14,13 @@ Exit codes: 0 success, 1 install/dependency failure, 2 usage/validation error.
 
 import argparse
 import getpass
+import logging
 import os
 import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
+from src import __version__  # noqa: E402  (single source of truth)
 from src.core import tools
 from src.core.validation import (
     ValidationError,
@@ -25,9 +29,6 @@ from src.core.validation import (
     validate_timezone,
     validate_username,
 )
-
-__version__ = "2.0.0"
-
 
 # -- injectable seams (patched by tests) --------------------------------------
 
@@ -69,10 +70,49 @@ def _make_install_config(**kwargs):
     return InstallConfig(**kwargs)
 
 
+# -- logging --------------------------------------------------------------------
+
+def log_file_path() -> Path:
+    """Where the rotating diagnostic log lives (never silently nowhere,
+    which is where a --windowed exe's stderr goes)."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "LinuxOSInstaller" / "installer.log"
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "linux-installer" / "installer.log"
+
+
+def configure_logging() -> Path:
+    """Configure root logging once: stderr + rotating file. Idempotent."""
+    path = log_file_path()
+    root = logging.getLogger()
+    if getattr(root, "_linux_installer_configured", False):
+        return path
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    stream = logging.StreamHandler()
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+    except OSError:
+        pass  # stderr handler still covers console runs
+    root._linux_installer_configured = True  # type: ignore[attr-defined]
+    return path
+
+
 # -- dependency check -----------------------------------------------------------
 
 def check_deps() -> bool:
-    """Print dependency status; True only when everything required exists."""
+    """Print dependency status; True only when everything required exists.
+
+    On Windows this also probes for mkfs.ext4 *inside* WSL (finding
+    wsl.exe proves nothing), diskpart, WMI and admin rights — a green
+    --check must mean an install can actually start.
+    """
     status = tools.tool_status()
     ok = True
     labels = {
@@ -81,15 +121,27 @@ def check_deps() -> bool:
         "wsl": "WSL2 (Windows)",
         "grub-mkimage": "grub-mkimage (asset setup only)",
     }
+    seven_zip = status.get("7z")
+    version = tools.seven_zip_version(seven_zip) if seven_zip else None
+    version_suffix = f" {'.'.join(map(str, version))}" if version else ""
+    if version is not None and version < (25, 1):
+        version_suffix += " (upgrade to 25.01+ recommended)"
     for key, label in labels.items():
         value = status.get(key)
-        print(f"  {label:38s} {'OK  ' + value if value else 'missing'}")
+        extra = version_suffix if key == "7z" and value else ""
+        print(f"  {label:38s} {'OK  ' + value + extra if value else 'missing'}")
 
-    if not status.get("7z"):
+    if not seven_zip:
         print("Missing: 7-Zip — install from https://7-zip.org")
         ok = False
-    if not status.get("mkfs.ext4") and not status.get("wsl"):
-        print("Missing: mkfs.ext4 — install e2fsprogs (Linux) or WSL2+e2fsprogs (Windows)")
+
+    wsl_mkfs = None
+    if not status.get("mkfs.ext4"):
+        wsl_mkfs = tools.wsl_mkfs_available()
+        if wsl_mkfs:
+            print(f"  {'mkfs.ext4 via WSL2':38s} OK  {wsl_mkfs} (probed inside distro)")
+    if not status.get("mkfs.ext4") and not wsl_mkfs:
+        print("Missing: mkfs.ext4 — install e2fsprogs (Linux) or WSL2 + `sudo apt install e2fsprogs squashfs-tools` (Windows)")
         ok = False
 
     try:
@@ -104,6 +156,21 @@ def check_deps() -> bool:
         print(f"  {'ttkbootstrap (GUI)':38s} OK")
     except ImportError:
         print(f"  {'ttkbootstrap (GUI)':38s} missing (GUI unavailable; CLI still works)")
+
+    if sys.platform == "win32":
+        diskpart = tools.find_diskpart()
+        print(f"  {'diskpart':38s} {'OK  ' + diskpart if diskpart else 'missing'}")
+        if not diskpart:
+            ok = False
+        try:
+            import wmi  # noqa: F401
+            print(f"  {'WMI (disk detection)':38s} OK")
+        except ImportError:
+            print(f"  {'WMI (disk detection)':38s} missing (pip install WMI) — disks will be locked")
+        admin = _is_admin()
+        print(f"  {'administrator rights':38s} {'OK' if admin else 'missing (run elevated)'}")
+        if not admin:
+            ok = False
 
     print("All required dependencies OK." if ok else "Some required dependencies are missing.")
     return ok
@@ -173,7 +240,12 @@ def run_cli(args) -> int:
         print("  No drives found.")
         return 1
     for disk in disks:
-        marker = " [SYSTEM DISK - CANNOT SELECT]" if disk.is_system else ""
+        if disk.is_system:
+            marker = " [SYSTEM DISK - CANNOT SELECT]"
+        elif getattr(disk, "system_detection_unknown", False):
+            marker = " [LOCKED - system disk could not be positively identified]"
+        else:
+            marker = ""
         index_label = disk.index if disk.index is not None else "?"
         print(f"  Disk {index_label}: {disk.display_name}{marker}")
 
@@ -182,6 +254,9 @@ def run_cli(args) -> int:
         for disk in disks:
             if disk.index == args.disk and disk.is_system:
                 print(f"\nERROR: Disk {args.disk} is the system disk and cannot be overwritten.")
+                return 2
+            if disk.index == args.disk and getattr(disk, "system_detection_unknown", False):
+                print(f"\nERROR: Disk {args.disk} is locked: the system disk could not be positively identified.")
                 return 2
         for disk in disks:
             if disk.index == args.disk and disk.is_selectable:
@@ -200,6 +275,9 @@ def run_cli(args) -> int:
             for disk in disks:
                 if disk.index == chosen and disk.is_system:
                     print("  That is the system disk — refusing. Pick another drive.")
+                    chosen = None
+                elif disk.index == chosen and getattr(disk, "system_detection_unknown", False):
+                    print("  Drives are locked because the system disk could not be identified — refusing.")
                     chosen = None
             if chosen is None:
                 continue
@@ -292,16 +370,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_CLI_ONLY_PREFIXES = (
+    "--iso", "--disk", "--boot-mode", "--hostname", "--username",
+    "--password", "--password-env", "--timezone", "--assume-yes", "--dry-run",
+)
+
+
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.version:
-        print(__version__)
-        return 0
-    if args.check:
-        return 0 if check_deps() else 1
-    if args.cli:
-        return run_cli(args)
-    return run_gui()
+    configure_logging()
+    argv_list = list(sys.argv[1:]) if argv is None else list(argv)
+    # CLI-only flags without --cli would otherwise be silently ignored
+    # while the GUI launches — a nasty surprise in scripts/cron.
+    if not any(a == "--cli" or a == "--check" or a == "--version" for a in argv_list):
+        stray = [a for a in argv_list if any(a == p or a.startswith(p + "=") for p in _CLI_ONLY_PREFIXES)]
+        if stray:
+            print(f"ERROR: {stray[0]} requires --cli (add --cli or remove the flag).", file=sys.stderr)
+            return 2
+    try:
+        args = build_parser().parse_args(argv_list)
+    except SystemExit as exc:  # argparse usage errors / --help
+        return int(exc.code or 0)
+    try:
+        if args.version:
+            print(__version__)
+            return 0
+        if args.check:
+            return 0 if check_deps() else 1
+        if args.cli:
+            return run_cli(args)
+        return run_gui()
+    except EOFError:
+        print("\nERROR: input closed (EOF) — nothing was installed.", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nERROR: interrupted by user.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

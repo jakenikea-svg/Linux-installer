@@ -28,14 +28,22 @@ except ImportError:  # pragma: no cover - exercised only without ttkbootstrap
 
     _HAS_BOOTSTRAP = False
 
+from src import __version__
 from src.core.disk_manager import DiskDetector, DiskDevice, DiskFormatter
 from src.core.filesystem import InstallConfig
 from src.core.install_engine import InstallEngine
 from src.core.iso_handler import ISOHandler, ISOInfo
-from src.core.validation import ValidationError, validate_settings
+from src.core.validation import (
+    ValidationError,
+    validate_hostname,
+    validate_password,
+    validate_settings,
+    validate_timezone,
+    validate_username,
+)
 
 TITLE = "Linux OS Installer"
-VERSION = "2.0.0"
+VERSION = __version__
 STEP_NAMES = ["Welcome", "Select ISO", "Select Disk", "Settings", "Confirm", "Installing", "Done"]
 WINDOW_W, WINDOW_H = 940, 640
 
@@ -67,6 +75,9 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         self._install_thread: threading.Thread | None = None
         self._log_lines = []
         self._ui_queue: queue.Queue = queue.Queue()
+        self._iso_seq = 0
+        self._disks_seq = 0
+        self._closing = False
 
         self.frames = {}
         self._build_layout()
@@ -137,17 +148,42 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
     def _poll_queue(self):
         try:
             while True:
-                kind, payload = self._ui_queue.get_nowait()
+                try:
+                    kind, payload = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
                 handler = getattr(self, f"_handle_{kind}", None)
                 if handler:
-                    handler(payload)
-        except queue.Empty:
-            pass
-        self.after(120, self._poll_queue)
+                    try:
+                        handler(payload)
+                    except Exception:  # noqa: BLE001 - one bad event must not freeze the UI
+                        import traceback
+
+                        traceback.print_exc()
+                        try:
+                            self._log_lines.append(traceback.format_exc())
+                        except Exception:  # noqa: BLE001
+                            pass
+        finally:
+            try:
+                self.after(120, self._poll_queue)
+            except Exception:  # noqa: BLE001 - window already destroyed
+                pass
 
     def _handle_iso_result(self, payload):
+        seq = None
+        path = None
+        if len(payload) == 4:
+            ok, msg, info, seq = payload
+        elif len(payload) == 5:
+            ok, msg, info, seq, path = payload
+        else:
+            ok, msg, info = payload
+        if seq is not None and seq != self._iso_seq:
+            return  # stale analysis for a since-changed path
+        if path is not None and path != self.iso_path:
+            return
         self._iso_pending = False
-        ok, msg, info = payload
         if ok and info is not None:
             self.iso_info = info
             self.iso_labels["distro"].configure(text=info.distro_name or "Unknown")
@@ -162,7 +198,14 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             self.iso_info = None
             self.iso_status.configure(text=f"Invalid ISO: {msg}", foreground="#e5534b")
 
-    def _handle_disks_result(self, disks):
+    def _handle_disks_result(self, payload):
+        error = None
+        if isinstance(payload, tuple) and len(payload) == 3:
+            seq, disks, error = payload
+            if seq != self._disks_seq:
+                return
+        else:
+            disks = payload
         self.disks = disks
         for item in self.disk_tree.get_children():
             self.disk_tree.delete(item)
@@ -176,11 +219,17 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                     disk.label or "-",
                     f"{disk.size_gb:.1f} GB",
                     disk.model or "-",
-                    "⚠ SYSTEM" if disk.is_system else ("" if disk.is_selectable else "index ?"),
+                    "⚠ SYSTEM" if disk.is_system
+                    else ("🔒 LOCKED" if getattr(disk, "system_detection_unknown", False)
+                          else ("" if disk.is_selectable else "index ?")),
                 ),
             )
         selectable = [d for d in disks if d.is_selectable]
-        if selectable:
+        if error:
+            self.disk_label.configure(
+                text=f"Could not enumerate drives: {error}", foreground="#e5534b",
+            )
+        elif selectable:
             self.disk_label.configure(
                 text=f"{len(selectable)} selectable drive(s) — system disk excluded.",
                 foreground="green",
@@ -296,13 +345,18 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             return
         self.iso_path = path
         self._iso_pending = True
+        self._iso_seq += 1
+        seq = self._iso_seq
         self.iso_status.configure(text="Analyzing ISO…", foreground="orange")
 
         def work():
-            handler = ISOHandler()
-            ok, msg = handler.validate_iso(path)
-            info = handler.analyze_iso(path) if ok else None
-            self._ui_queue.put(("iso_result", (ok, msg, info)))
+            try:
+                handler = ISOHandler()
+                ok, msg = handler.validate_iso(path)
+                info = handler.analyze_iso(path) if ok else None
+            except Exception as exc:  # noqa: BLE001 - always answer the UI thread
+                ok, msg, info = False, str(exc), None
+            self._ui_queue.put(("iso_result", (ok, msg, info, seq, path)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -335,10 +389,16 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
 
     def _refresh_disks(self):
         self.selected_disk = None
+        self._disks_seq += 1
+        seq = self._disks_seq
 
         def work():
-            disks = DiskDetector().detect_all()
-            self._ui_queue.put(("disks_result", disks))
+            try:
+                disks = DiskDetector().detect_all()
+                payload = (seq, disks, None)
+            except Exception as exc:  # noqa: BLE001 - always answer the UI thread
+                payload = (seq, [], str(exc))
+            self._ui_queue.put(("disks_result", payload))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -346,13 +406,24 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         sel = self.disk_tree.selection()
         if not sel:
             return
-        idx = int(sel[0])
-        disk = self.disks[idx]
+        try:
+            idx = int(sel[0])
+            disk = self.disks[idx]
+        except (ValueError, IndexError):
+            return
         if disk.is_system:
             self.disk_tree.selection_remove(sel[0])
             self.selected_disk = None
             self.disk_label.configure(
                 text="⛔ That is your system disk — it is locked and cannot be used.",
+                foreground="#e5534b",
+            )
+            return
+        if getattr(disk, "system_detection_unknown", False):
+            self.disk_tree.selection_remove(sel[0])
+            self.selected_disk = None
+            self.disk_label.configure(
+                text="🔒 Drives are locked: the system disk could not be positively identified.",
                 foreground="#e5534b",
             )
             return
@@ -365,7 +436,13 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             )
             return
         self.selected_disk = disk
-        self.disk_label.configure(text=f"Selected: {disk.display_name}", foreground="green")
+        if disk.media_type == "Internal" and not disk.is_removable:
+            self.disk_label.configure(
+                text=f"Selected (internal disk — double-check!): {disk.display_name}",
+                foreground="#c9a227",
+            )
+        else:
+            self.disk_label.configure(text=f"Selected: {disk.display_name}", foreground="green")
 
     # -- step 4: settings ------------------------------------------------------------
 
@@ -431,6 +508,33 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         return list(getattr(self, "_pw_entries", []))
 
     def _validate_settings_fields(self) -> bool:
+        checks = {
+            "Hostname:": lambda: validate_hostname(self.hostname_var.get()),
+            "Username:": lambda: validate_username(self.username_var.get()),
+            "Password:": lambda: validate_password(self.password_var.get()),
+            "Timezone:": lambda: validate_timezone(self.tz_var.get()),
+        }
+        all_ok = True
+        for label, check in checks.items():
+            err_label = self._field_errors.get(label)
+            try:
+                check()
+                if err_label is not None:
+                    err_label.configure(text="")
+            except ValidationError as exc:
+                all_ok = False
+                if err_label is not None:
+                    err_label.configure(text=str(exc))
+        # Confirm-password mismatch is reported on the Confirm row.
+        confirm_err = self._field_errors.get("Confirm:")
+        if self.password_var.get() != self.password2_var.get():
+            all_ok = False
+            if confirm_err is not None:
+                confirm_err.configure(text="Passwords do not match.")
+        elif confirm_err is not None:
+            confirm_err.configure(text="")
+        if not all_ok:
+            return False
         try:
             values = validate_settings(
                 self.hostname_var.get(), self.username_var.get(),
@@ -523,8 +627,16 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
             defaultextension=".log", filetypes=[("Log files", "*.log"), ("All files", "*.*")],
         )
         if path:
+            header = [
+                f"Linux OS Installer {VERSION}",
+                f"Python {sys.version.split()[0]} on {sys.platform}",
+                f"ISO: {self.iso_path or '-'}",
+                f"Target: {self.selected_disk.display_name if self.selected_disk else '-'}",
+                f"Boot mode: {self.boot_mode}",
+                "",
+            ]
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(self._log_lines))
+                fh.write("\n".join(header + self._log_lines))
             messagebox.showinfo("Log saved", f"Saved to:\n{path}")
 
     def _cancel_install(self):
@@ -556,7 +668,7 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         def work():
             try:
                 result = engine.run()
-            except Exception as exc:  # engine guards itself; belt and braces for the UI
+            except Exception as exc:  # noqa: BLE001 - engine guards itself; belt and braces for the UI
                 result = (False, f"Unexpected error: {exc}")
             self._ui_queue.put(("install_done", result))
 
@@ -588,6 +700,10 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         keys.pack(fill="x", pady=6)
         ttk.Label(keys, text="Dell: F12   •   HP: F9   •   Lenovo: F12   •   ASUS: F8/Esc   •   Acer: F12",
                   font=("Segoe UI", 9)).pack(anchor="w")
+
+        # The log matters most on failure — it must be reachable from here
+        # (Back is disabled on this step and the Installing frame is hidden).
+        ttk.Button(f, text="Save log", command=self._save_log, width=14).pack(anchor="w", pady=(12, 0))
 
     def _update_complete(self):
         if self.install_success:
@@ -708,7 +824,16 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                 "drive incomplete.\n\nCancel the install and exit?",
             ):
                 self._cancel_install()
-                self.destroy()
+                self._closing = True
+                self.phase_label.configure(text="Cancelling… waiting for the current step to stop safely.")
+                self.after(250, self._wait_and_close)
+            return
+        self.destroy()
+
+    def _wait_and_close(self):
+        thread = self._install_thread
+        if thread is not None and thread.is_alive():
+            self.after(250, self._wait_and_close)
             return
         self.destroy()
 

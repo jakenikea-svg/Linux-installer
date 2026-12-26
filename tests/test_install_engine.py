@@ -1,10 +1,22 @@
+import uuid as uuid_module
 from pathlib import Path
+
+import pytest
 
 from src.core import install_engine as engine_module
 from src.core.disk_manager import DiskDevice
 from src.core.filesystem import InstallConfig
 from src.core.install_engine import InstallEngine, InstallPhase
-from src.core.raw_writer import FileRawWriter
+from src.core.raw_writer import FileRawReader, FileRawWriter
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_tools(monkeypatch):
+    # Never let real host tool discovery (or a WSL probe) leak into engine
+    # tests — especially on the Windows CI job where neither exists.
+    monkeypatch.setattr(engine_module.tools, "find_mkfs_ext4", lambda: "/sbin/mkfs.ext4")
+    monkeypatch.setattr(engine_module.tools, "wsl_mkfs_available", lambda: None)
+    monkeypatch.setattr(engine_module.tools, "seven_zip_version", lambda exe=None: None)
 
 
 def _iso(tmp_path):
@@ -88,7 +100,7 @@ class FakeGrub:
         return True, "grub ok"
 
 
-def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_mode="uefi"):
+def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_mode="uefi", **engine_kwargs):
     esp = tmp_path / "esp"
     esp.mkdir(exist_ok=True)
     root_file = tmp_path / "root.img"
@@ -118,6 +130,7 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         partition_offset_finder=lambda idx, n: 1024 * 1024,
         volume_serial_reader=lambda letter: 0x12345678,
         require_admin=False,
+        **engine_kwargs,
     )
     if holder is not None:
         holder["engine"] = engine
@@ -130,7 +143,8 @@ def test_happy_path_order_and_completion(tmp_path, monkeypatch):
     engine, phases, fs, root_file = _make_engine(tmp_path, calls)
     ok, msg = engine.run()
     assert ok is True, msg
-    assert calls == ["partition", "assemble", "config", "grubcfg", "swapfile", "image", "grub", "grubcfg"]
+    # Assembly (and its failure modes) now happen BEFORE anything is erased.
+    assert calls == ["assemble", "partition", "config", "grubcfg", "swapfile", "image", "grub", "grubcfg"]
     assert phases[-1] is InstallPhase.COMPLETE
     assert fs.efi_uuid == "1234-5678"
     assert root_file.read_bytes()[:9] == b"EXT4IMAGE"
@@ -178,12 +192,30 @@ def test_missing_7z_rejected_before_partitioning(tmp_path, monkeypatch):
 def test_cancellation_stops_before_extraction(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
-    holder = {}
-    engine, phases, _, _ = _make_engine(tmp_path, calls, holder=holder)
+    engine, phases, _, _ = _make_engine(tmp_path, calls)
+    engine.cancel()
     ok, msg = engine.run()
     assert ok is False
     assert "cancel" in msg.lower()
     assert "assemble" not in calls
+    assert "partition" not in calls
+
+
+def test_cancellation_during_assembly_never_partitions(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, phases, fs, _ = _make_engine(tmp_path, calls)
+    real_assemble = fs.assemble_rootfs
+
+    def cancelling_assemble(*a, **kw):
+        engine.cancel()
+        return real_assemble(*a, **kw)
+
+    fs.assemble_rootfs = cancelling_assemble
+    ok, msg = engine.run()
+    assert ok is False
+    assert "cancel" in msg.lower()
+    assert "partition" not in calls
 
 
 def test_invalid_config_rejected_before_partitioning(tmp_path, monkeypatch):
@@ -235,3 +267,163 @@ def test_low_temp_space_rejected_before_partitioning(tmp_path, monkeypatch):
     assert ok is False
     assert "space" in msg.lower()
     assert "partition" not in calls
+
+
+def _fake_iso_info(tmp_path, **kw):
+    from src.core.iso_handler import ISOInfo
+
+    base = dict(
+        filepath=_iso(tmp_path), filename="ubuntu.iso", size_bytes=101 * 1024 * 1024,
+        distro_name="Ubuntu", distro_version="24.04", arch="x86_64",
+        has_efi=True, has_bios=True, distro_type="casper", label="",
+        layout_known=True, has_squashfs=True,
+    )
+    return ISOInfo(**{**base, **kw})
+
+
+def test_unsupported_iso_layout_rejected_before_any_erasure(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _, _ = _make_engine(tmp_path, calls)
+    engine.iso_handler.analyze_iso = lambda path: _fake_iso_info(tmp_path, has_squashfs=False)
+    ok, msg = engine.run()
+    assert ok is False
+    assert "squashfs" in msg.lower() and "unsupported" in msg.lower()
+    assert "partition" not in calls and "assemble" not in calls
+
+
+def test_non_x86_iso_rejected_before_any_erasure(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _, _ = _make_engine(tmp_path, calls)
+    engine.iso_handler.analyze_iso = lambda path: _fake_iso_info(tmp_path, arch="aarch64")
+    ok, msg = engine.run()
+    assert ok is False
+    assert "aarch64" in msg
+    assert "partition" not in calls
+
+
+def test_oversized_rootfs_rejected_before_partitioning(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    monkeypatch.setattr(engine_module, "dir_size", lambda path: 40 * 1024**3)
+    calls = []
+    engine, _, _, _ = _make_engine(tmp_path, calls)
+    ok, msg = engine.run()
+    assert ok is False
+    assert "does not fit" in msg and "Nothing was erased" in msg
+    assert "partition" not in calls
+
+
+def test_system_detection_unknown_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _, _ = _make_engine(tmp_path, calls, target=_disk(system_detection_unknown=True))
+    ok, msg = engine.run()
+    assert ok is False
+    assert "positively" in msg
+    assert "partition" not in calls
+
+
+def test_target_changed_since_selection_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target_revalidator=lambda target: None,
+    )
+    ok, msg = engine.run()
+    assert ok is False
+    assert "re-select" in msg or "no longer present" in msg
+    assert "partition" not in calls
+
+
+def test_hybrid_grub_failure_fails_install(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+
+    class FailingGrub(FakeGrub):
+        def install(self, *a, **kw):
+            self.calls.append("grub")
+            return False, "BIOS GRUB assets (i386-pc/boot.img, core.img) not found."
+
+    engine, phases, _, _ = _make_engine(
+        tmp_path, calls, grub=FailingGrub(calls), boot_mode="hybrid",
+    )
+    ok, msg = engine.run()
+    assert ok is False
+    assert "BIOS" in msg
+    assert phases[-1] is InstallPhase.FAILED
+
+
+def _prepared_staging(tmp_path):
+    staging = tmp_path / "stage"
+    (staging / "boot").mkdir(parents=True)
+    (staging / "boot" / "vmlinuz").write_text("k")
+    (staging / "etc").mkdir()
+    (staging / "etc" / "fstab").write_text("UUID=x / ext4 defaults 0 1\n")
+    esp = tmp_path / "esp"
+    (esp / "grub").mkdir(parents=True)
+    return staging, esp
+
+
+def test_verify_root_readback_detects_missing_ext4(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    root_file = tmp_path / "root.img"
+    root_file.write_bytes(b"\x00" * 4096)
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls,
+        volume_reader_factory=lambda letter: FileRawReader(str(root_file)),
+    )
+    engine.root_uuid = str(uuid_module.uuid4())
+    engine._root_letter = "E:"
+    staging, esp = _prepared_staging(tmp_path)
+    (esp / "grub" / "grub.cfg").write_text(f"root=UUID={engine.root_uuid}\n")
+    ok, msg = engine._verify(str(staging), str(esp))
+    assert ok is False
+    assert "ext4" in msg.lower()
+
+
+def test_verify_readback_passes_with_real_superblock_and_mbr(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    root_uuid = str(uuid_module.uuid4())
+    root_block = bytearray(4096)
+    root_block[1024 + 56:1024 + 58] = b"\x53\xef"
+    root_block[1024 + 104:1024 + 120] = uuid_module.UUID(root_uuid).bytes
+    root_file = tmp_path / "root-check.img"
+    root_file.write_bytes(bytes(root_block))
+    disk_file = tmp_path / "disk-check.img"
+    disk = bytearray(4096)
+    disk[510:512] = b"\x55\xaa"
+    disk_file.write_bytes(bytes(disk))
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, boot_mode="bios",
+        volume_reader_factory=lambda letter: FileRawReader(str(root_file)),
+        disk_reader_factory=lambda idx: FileRawReader(str(disk_file)),
+    )
+    engine.root_uuid = root_uuid
+    engine._root_letter = "E:"
+    engine._bios_offset = 512
+    staging, esp = _prepared_staging(tmp_path)
+    (esp / "grub" / "grub.cfg").write_text(f"root=UUID={root_uuid}\n")
+    ok, msg = engine._verify(str(staging), str(esp))
+    assert ok is True, msg
+
+
+def test_verify_bios_readback_detects_missing_signature(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    disk_file = tmp_path / "disk.img"
+    disk_file.write_bytes(b"\x00" * 4096)
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, boot_mode="bios",
+        disk_reader_factory=lambda idx: FileRawReader(str(disk_file)),
+        volume_reader_factory=lambda letter: FileRawReader(str(disk_file)),
+    )
+    engine.root_uuid = str(uuid_module.uuid4())
+    engine._bios_offset = 512
+    staging, esp = _prepared_staging(tmp_path)
+    (esp / "grub" / "grub.cfg").write_text(f"root=UUID={engine.root_uuid}\n")
+    ok, msg = engine._verify(str(staging), str(esp))
+    assert ok is False
+    assert "55AA" in msg or "ext4" in msg.lower()

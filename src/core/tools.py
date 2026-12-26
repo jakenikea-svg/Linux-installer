@@ -2,10 +2,13 @@
 
 Single home for "is this tool available and where" so the ISO handler, the
 filesystem installer and the engine's preflight all agree. Discovery is
-path-based only (no executing `--help` probes).
+path-based, plus explicit WSL command probes where merely finding
+``wsl.exe`` proves nothing about what is installed inside the distro.
 """
 
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,6 +55,60 @@ def find_mkfs_ext4() -> str | None:
 
 def find_grub_mkimage() -> str | None:
     return find_executable(["grub-mkimage", "grub2-mkimage"])
+
+
+def find_diskpart() -> str | None:
+    if sys.platform != "win32":
+        return None
+    return find_executable(["diskpart", "diskpart.exe"])
+
+
+def seven_zip_version(seven_zip: str | None = None) -> tuple[int, ...] | None:
+    """Parsed 7-Zip version (e.g. ``(25, 1)``), or None if undeterminable.
+
+    Versions before 25.01 mishandle malicious symlink entries during
+    extraction, which matters because we extract untrusted images while
+    elevated — callers surface this as a warning, not a hard failure.
+    """
+    exe = seven_zip or find_7z()
+    if not exe:
+        return None
+    try:
+        result = subprocess.run([exe, "i"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"7-Zip\s+(\d+(?:\.\d+)+)", result.stdout or "")
+    if not match:
+        return None
+    return tuple(int(p) for p in match.group(1).split("."))
+
+
+def _wsl_command(command: str, timeout: int = 20) -> str | None:
+    """Return the wsl.exe path if ``command`` exists inside the default
+    WSL distro, else None. Finding wsl.exe alone proves nothing."""
+    wsl = wsl_available()
+    if not wsl:
+        return None
+    try:
+        result = subprocess.run(
+            [wsl, "-e", "sh", "-lc", f"command -v {command}"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0 and (result.stdout or "").strip():
+        return wsl
+    return None
+
+
+def wsl_mkfs_available() -> str | None:
+    """wsl.exe path only if mkfs.ext4 is actually installed in the distro."""
+    return _wsl_command("mkfs.ext4")
+
+
+def wsl_command_available(command: str) -> str | None:
+    """wsl.exe path only if ``command`` exists inside the WSL distro."""
+    return _wsl_command(command)
 
 
 def wsl_available() -> str | None:

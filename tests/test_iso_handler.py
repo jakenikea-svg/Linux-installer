@@ -105,3 +105,37 @@ def test_filename_parsing_no_prefix_traps():
     assert parse_name("archlinux-2026.01.01-x86_64.iso").distro_name == "Arch Linux"
     assert parse_name("linux-mint-21.3.iso").distro_name == "Linux Mint"
     assert parse_name("voidlinux-2026-x86_64.iso").distro_name == "Void Linux"
+
+
+def test_layout_known_from_listing_with_squashfs(tmp_path, monkeypatch):
+    monkeypatch.setattr(iso_handler.tools, "find_7z", lambda: "7z")
+    listing = "casper\\filesystem.squashfs\n"
+    monkeypatch.setattr(
+        iso_handler.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout=listing, returncode=0),
+    )
+    info = ISOHandler().analyze_iso(_sparse_iso(tmp_path, cd001=True))
+    assert info.layout_known is True
+    assert info.has_squashfs is True
+
+
+def test_layout_known_without_squashfs_is_unsupported_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(iso_handler.tools, "find_7z", lambda: "7z")
+    listing = "isolinux\\vmlinuz\nEFI\\Boot\\bootx64.efi\n"
+    monkeypatch.setattr(
+        iso_handler.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout=listing, returncode=0),
+    )
+    info = ISOHandler().analyze_iso(_sparse_iso(tmp_path, cd001=True))
+    assert info.layout_known is True
+    assert info.has_squashfs is False
+
+
+def test_layout_unknown_when_7z_listing_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(iso_handler.tools, "find_7z", lambda: "7z")
+    monkeypatch.setattr(
+        iso_handler.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout="ERROR: not an archive", returncode=2),
+    )
+    info = ISOHandler().analyze_iso(_sparse_iso(tmp_path, cd001=True))
+    assert info.layout_known is False

@@ -12,10 +12,17 @@ the partition table intact) and ``core.img`` at the BIOS boot offset
 """
 
 import shutil
+import struct
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+# grub-bios-setup patches these fields in boot.img (util/setup.c):
+_BOOT_KERNEL_SECTOR_OFF = 0x5C  # grub_uint64 LE: first sector of core.img
+_BOOT_DRIVE_OFF = 0x64           # grub_uint8: 0xFF = "current boot disk"
+_SECTOR = 512
+_BLOCKLIST_ENTRY = struct.Struct("<QHH")  # first_sector, len, segment
 
 
 def _repo_root() -> Path:
@@ -181,6 +188,50 @@ class GrubInstaller:
 
     # -- BIOS ----------------------------------------------------------------------
 
+    @staticmethod
+    def patch_boot_and_core(boot_img: bytes, core_img: bytes, bios_offset: int) -> tuple[bytes, bytes]:
+        """Patch template boot.img/core.img for embedding at ``bios_offset``.
+
+        Mirrors what ``grub-bios-setup`` does: point boot.img's
+        ``kernel_sector`` (offset 0x5C) at the core image and fill in the
+        absolute blocklist in core.img's first sector. Without this a
+        GPT BIOS-boot partition (offset ≫ sector 1) is never found.
+        Raises ValueError on implausible inputs rather than writing
+        boot code that cannot work.
+        """
+        if bios_offset % _SECTOR != 0:
+            raise ValueError(f"BIOS offset {bios_offset} is not sector-aligned.")
+        if len(boot_img) < 446:
+            raise ValueError(f"boot.img too small ({len(boot_img)} bytes).")
+        if len(core_img) < _SECTOR:
+            raise ValueError(f"core.img too small ({len(core_img)} bytes).")
+        target_sector = bios_offset // _SECTOR
+
+        boot = bytearray(boot_img[:446])
+        struct.pack_into("<Q", boot, _BOOT_KERNEL_SECTOR_OFF, target_sector)
+        boot[_BOOT_DRIVE_OFF] = 0xFF
+
+        core = bytearray(core_img)
+        core_sectors = (len(core) + _SECTOR - 1) // _SECTOR
+        entries: list[int] = []
+        off = _SECTOR - _BLOCKLIST_ENTRY.size
+        while off >= 0:
+            _first, length, _segment = _BLOCKLIST_ENTRY.unpack_from(core, off)
+            if length == 0:
+                break
+            if length > core_sectors + 64:
+                raise ValueError("core.img blocklist looks invalid; refusing to patch.")
+            entries.append(off)
+            off -= _BLOCKLIST_ENTRY.size
+        if not entries:
+            raise ValueError("core.img has no blocklist entry to patch.")
+        first_val = _BLOCKLIST_ENTRY.unpack_from(core, entries[0])[0]
+        delta = target_sector - first_val
+        for entry_off in entries:
+            first, length, segment = _BLOCKLIST_ENTRY.unpack_from(core, entry_off)
+            _BLOCKLIST_ENTRY.pack_into(core, entry_off, first + delta, length, segment)
+        return bytes(boot), bytes(core)
+
     def install_bios(self, writer, bios_offset: int = 512) -> tuple[bool, str]:
         """Write boot.img (first 446 bytes only) + core.img via a RawWriter."""
         pc = self.assets_dir / "i386-pc"
@@ -194,11 +245,17 @@ class GrubInstaller:
         if writer is None:
             return False, "BIOS GRUB install requires a raw disk writer."
 
-        boot_code = boot_img.read_bytes()[:446]
-        if len(boot_code) < 446:
-            return False, f"boot.img too small ({len(boot_code)} bytes)."
+        try:
+            boot_code, core_code = self.patch_boot_and_core(
+                boot_img.read_bytes(), core_img.read_bytes(), bios_offset,
+            )
+        except ValueError as exc:
+            return False, (
+                f"Could not patch GRUB BIOS boot code for offset {bios_offset}: {exc} "
+                "Regenerate assets with setup_grub_assets.py."
+            )
         writer.write_at(0, boot_code)
-        writer.write_at(bios_offset, core_img.read_bytes())
+        writer.write_at(bios_offset, core_code)
         self._log("Wrote BIOS boot code (boot.img/core.img).")
         return True, "BIOS GRUB installed."
 
@@ -279,6 +336,8 @@ menuentry "Power Off" {{
         disk_writer=None,
         bios_offset: int = 512,
     ) -> tuple[bool, str]:
+        if self.boot_mode not in ("uefi", "bios", "hybrid"):
+            return False, f"Unknown boot mode {self.boot_mode!r}."
         if self.boot_mode in ("uefi", "hybrid"):
             ok, msg = self.install_uefi(staging_dir, efi_mount)
             if not ok:
@@ -286,11 +345,9 @@ menuentry "Power Off" {{
         if self.boot_mode in ("bios", "hybrid"):
             ok, msg = self.install_bios(disk_writer, bios_offset=bios_offset)
             if not ok:
-                if self.boot_mode == "bios":
-                    return False, msg
-                self._log(f"Warning: BIOS boot not installed ({msg}) UEFI boot remains available.")
-        if self.boot_mode not in ("uefi", "bios", "hybrid"):
-            return False, f"Unknown boot mode {self.boot_mode!r}."
+                # Hybrid was explicitly requested: a silently BIOS-less
+                # "success" is how unbootable-on-legacy machines ship.
+                return False, msg
 
         cfg_target = Path(efi_mount) / "grub" if efi_mount else None
         if cfg_target is not None:

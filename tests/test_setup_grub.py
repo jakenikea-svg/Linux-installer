@@ -32,6 +32,16 @@ def test_missing_grub_mkimage_is_failure(tmp_path, monkeypatch):
     assert (tmp_path / "grub" / "README.txt").exists()
 
 
+def test_existing_modules_filters_missing_mods(tmp_path):
+    # GRUB 2.14 removed efi_uga.mod; mkimage would fail on it outright.
+    (tmp_path / "efi_gop.mod").write_bytes(b"x")
+    (tmp_path / "fat.mod").write_bytes(b"x")
+    present = setup_grub_assets._existing_modules(
+        str(tmp_path), ["efi_gop", "efi_uga", "fat"]
+    )
+    assert present == ["efi_gop", "fat"]
+
+
 def test_run_mkimage_passes_config_as_real_file(tmp_path, monkeypatch):
     # GRUB 2.14 rejects "-c -" (cannot open `-`); the embedded config
     # must be handed to mkimage as a real file that exists during the call.

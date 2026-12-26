@@ -68,7 +68,15 @@ class FakeFS:
 
     def create_ext4_image(self, staging_dir, image_path, size_bytes, label=None, uuid=None):
         self.calls.append("image")
-        Path(image_path).write_bytes(b"EXT4IMAGE" * 100)
+        # Minimal fake ext4 image: EXT4IMAGE prefix (asserted by the
+        # happy-path test) plus a superblock at offset 1024 carrying
+        # the magic + UUID, so read-back verification passes against
+        # the real FileRawReader on every platform (incl. Windows CI).
+        data = bytearray(b"EXT4IMAGE" * 100)
+        data.extend(b"\x00" * (4096 - len(data)))
+        data[1024 + 56:1024 + 58] = b"\x53\xef"
+        data[1024 + 104:1024 + 120] = uuid_module.UUID(uuid).bytes
+        Path(image_path).write_bytes(bytes(data))
         return True, uuid
 
 
@@ -91,6 +99,9 @@ class FakeGrub:
 
     def install(self, staging_dir, efi_mount, root_uuid, disk_writer=None, bios_offset=512):
         self.calls.append("grub")
+        if disk_writer is not None:
+            # Leave a valid MBR signature so BIOS read-back passes.
+            disk_writer.write_at(510, b"\x55\xaa")
         if self.write_efi:
             boot = Path(efi_mount) / "EFI" / "Boot"
             boot.mkdir(parents=True, exist_ok=True)
@@ -120,6 +131,17 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
     # (correctly) refuse the fake target. Tests that exercise the
     # revalidator pass their own via engine_kwargs.
     engine_kwargs.setdefault("target_revalidator", lambda target: target)
+    # Likewise file-backed readers: on Windows the default readers are
+    # real volume/disk readers and would choke on the fake file paths
+    # used as "letters" here. Injecting readers also enables read-back
+    # verification on Linux, so the fakes above craft a realistic
+    # on-disk image (ext4 superblock + MBR signature).
+    engine_kwargs.setdefault(
+        "volume_reader_factory", lambda letter: FileRawReader(str(root_file))
+    )
+    engine_kwargs.setdefault(
+        "disk_reader_factory", lambda idx: FileRawReader(str(root_file))
+    )
     engine = InstallEngine(
         iso_path=_iso(tmp_path),
         target_disk=target or _disk(),

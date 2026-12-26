@@ -43,6 +43,20 @@ BIOS_MODULES = [
 ]
 
 
+def _existing_modules(modules_dir, modules):
+    """Drop modules this GRUB build doesn't ship.
+
+    Modules come and go between GRUB releases (e.g. ``efi_uga`` was
+    removed in 2.14, merged into ``efi_gop``) and grub-mkimage fails
+    hard on the first missing ``.mod`` — so filter to what exists.
+    """
+    present = [m for m in modules if (Path(modules_dir) / f"{m}.mod").is_file()]
+    skipped = [m for m in modules if m not in present]
+    if skipped:
+        print(f"  Skipping modules not in this GRUB build: {', '.join(skipped)}")
+    return present
+
+
 def _first_dir(candidates):
     for directory in candidates:
         if os.path.isdir(directory):
@@ -104,7 +118,8 @@ def setup() -> bool:
         print(f"Found EFI modules: {efi_mods}")
         embedded_cfg = b"search --set=root --file /grub/grub.cfg --no-floppy\nset prefix=($root)/grub\n"
         efi_ok = _run_mkimage(
-            grub_mkimage, "x86_64-efi", GRUB_DIR / "grubx64.efi", EFI_MODULES,
+            grub_mkimage, "x86_64-efi", GRUB_DIR / "grubx64.efi",
+            _existing_modules(efi_mods, EFI_MODULES),
             config=embedded_cfg,
         )
         mod_dst = GRUB_DIR / "x86_64-efi"
@@ -138,7 +153,8 @@ def setup() -> bool:
             b"configfile ($root)/grub/grub.cfg\n"
         )
         core_ok = _run_mkimage(
-            grub_mkimage, "i386-pc", pc_dst / "core.img", BIOS_MODULES, config=bios_cfg,
+            grub_mkimage, "i386-pc", pc_dst / "core.img",
+            _existing_modules(bios_mods, BIOS_MODULES), config=bios_cfg,
         )
         bios_ok = bool(boot_ok and core_ok)
         # Ship the full module set too (rescue/manual use, per-target mkimage).

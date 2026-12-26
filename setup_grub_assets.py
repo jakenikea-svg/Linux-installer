@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT = Path(__file__).parent
@@ -51,15 +52,24 @@ def _first_dir(candidates):
 
 def _run_mkimage(mkimage, fmt, output: Path, modules, prefix="/grub", config=None):
     cmd = [mkimage, "-O", fmt, "-o", str(output), "-p", prefix]
-    if config is not None:
-        cmd += ["-c", "-"]
+    config_path = None
     try:
-        result = subprocess.run(
-            cmd + modules, input=config, capture_output=True, timeout=120,
-        )
+        if config is not None:
+            # GRUB 2.14 dropped "-c -" (config from stdin): mkimage now
+            # fails with "cannot open `-`". Hand it a real temp file.
+            with tempfile.NamedTemporaryFile(
+                "wb", suffix=".cfg", delete=False
+            ) as fh:
+                fh.write(config)
+                config_path = fh.name
+            cmd += ["-c", config_path]
+        result = subprocess.run(cmd + modules, capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"  grub-mkimage failed to run: {exc}")
         return False
+    finally:
+        if config_path is not None:
+            Path(config_path).unlink(missing_ok=True)
     if result.returncode == 0 and output.exists():
         print(f"  Created: {output} ({output.stat().st_size / 1024:.0f} KB)")
         return True

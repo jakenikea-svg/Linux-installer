@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import setup_grub_assets
 
@@ -28,6 +30,30 @@ def test_missing_grub_mkimage_is_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_grub_assets.shutil, "which", lambda name: None)
     assert setup_grub_assets.setup() is False
     assert (tmp_path / "grub" / "README.txt").exists()
+
+
+def test_run_mkimage_passes_config_as_real_file(tmp_path, monkeypatch):
+    # GRUB 2.14 rejects "-c -" (cannot open `-`); the embedded config
+    # must be handed to mkimage as a real file that exists during the call.
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        cfg_path = cmd[cmd.index("-c") + 1]
+        seen["cfg_path"] = cfg_path
+        seen["cfg_bytes"] = Path(cfg_path).read_bytes()
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"img")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(setup_grub_assets.subprocess, "run", fake_run)
+    ok = setup_grub_assets._run_mkimage(
+        "grub-mkimage", "i386-pc", tmp_path / "core.img", ["biosdisk"],
+        config=b"search --file /grub/grub.cfg\n",
+    )
+    assert ok is True
+    assert seen["cfg_path"] != "-"
+    assert b"/grub/grub.cfg" in seen["cfg_bytes"]
+    assert not Path(seen["cfg_path"]).exists()  # temp file cleaned up
 
 
 def test_setup_bios_mkimage_failure_is_overall_failure(tmp_path, monkeypatch):

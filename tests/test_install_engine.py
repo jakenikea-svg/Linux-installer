@@ -115,6 +115,11 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         return True, "partitioned"
 
     phases = []
+    # Revalidation against real hardware must never leak into tests: on
+    # Windows the engine would otherwise enumerate real drives and
+    # (correctly) refuse the fake target. Tests that exercise the
+    # revalidator pass their own via engine_kwargs.
+    engine_kwargs.setdefault("target_revalidator", lambda target: target)
     engine = InstallEngine(
         iso_path=_iso(tmp_path),
         target_disk=target or _disk(),

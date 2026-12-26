@@ -235,7 +235,9 @@ def test_create_ext4_image_wsl_translation(monkeypatch, installer, tmp_path):
     assert "cp -a" in script
     assert "mkfs.ext4" in script
     assert ROOT_UUID in script
-    assert str(staging) in script  # already a WSL path: passed through
+    # POSIX tmp paths pass through unchanged; a real Windows tmp path
+    # (C:\...) is translated to its /mnt/c/... WSL form.
+    assert str(staging) in script or tools.win_path_to_wsl(str(staging)) in script
     assert script.index("cp -a") < script.index("mkfs.ext4")
 
 
@@ -254,6 +256,11 @@ def _fake_7z_factory(calls, *, with_squashfs=True, fail=False):
         calls.append(cmd)
         if fail:
             return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+        if not any(a.startswith("-o") for a in cmd):
+            # Not a 7z invocation (e.g. the WSL `command -v unsquashfs`
+            # probe on a real Windows host): report "not found" so the
+            # caller falls back to the 7z extraction path under test.
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
         target = cmd[2]
         out_arg = next(a for a in cmd if a.startswith("-o"))
         out_dir = out_arg[2:]

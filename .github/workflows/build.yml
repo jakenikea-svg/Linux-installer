@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -42,7 +42,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Download code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install GRUB
         run: |
@@ -94,7 +94,7 @@ jobs:
 
     steps:
       - name: Download code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Python
         uses: actions/setup-python@v5

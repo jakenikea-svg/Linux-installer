@@ -29,6 +29,11 @@ class ISOInfo:
     has_bios: bool
     distro_type: str     # "casper", "live", "anaconda", "archiso", "suse", "generic"
     label: str
+    # Populated only when a 7z listing was actually obtained (unknown
+    # otherwise — never guessed). Lets preflight reject unsupported
+    # (non-squashfs) images *before* any disk is erased.
+    layout_known: bool = False
+    has_squashfs: bool = False
 
     @property
     def size_gb(self) -> float:
@@ -148,8 +153,12 @@ class ISOHandler:
             )
         except (OSError, subprocess.TimeoutExpired):
             return
+        if result.returncode != 0:
+            return  # listing unusable: layout stays unknown, not "unsupported"
         # 7z on Windows lists paths with backslashes; normalize once.
         listing = (result.stdout or "").lower().replace("\\", "/")
+        info.layout_known = True
+        info.has_squashfs = ".squashfs" in listing
 
         info.has_efi = any(x in listing for x in ["efi/boot", "grubx64.efi", "bootx64.efi"])
         info.has_bios = any(x in listing for x in ["isolinux", "syslinux", "/boot/grub/"])

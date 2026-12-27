@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid as uuid_module
 from collections.abc import Callable
@@ -23,11 +24,18 @@ from enum import Enum
 from pathlib import Path
 
 from . import tools
-from .disk_manager import DiskDevice, DiskFormatter
+from .disk_manager import DiskDetector, DiskDevice, DiskFormatter
 from .filesystem import FilesystemInstaller, InstallConfig, dir_size
 from .grub_installer import GrubInstaller
 from .iso_handler import ISOHandler
-from .raw_writer import RawWriteCancelled, WindowsDiskWriter, WindowsVolumeWriter, write_stream
+from .raw_writer import (
+    RawWriteCancelled,
+    WindowsDiskReader,
+    WindowsDiskWriter,
+    WindowsVolumeReader,
+    WindowsVolumeWriter,
+    write_stream,
+)
 from .validation import ValidationError
 
 log = logging.getLogger(__name__)
@@ -67,6 +75,9 @@ class InstallEngine:
         grub_factory=None,
         volume_writer_factory=None,
         disk_writer_factory=None,
+        volume_reader_factory=None,
+        disk_reader_factory=None,
+        target_revalidator=None,
         letter_finder=None,
         partition_offset_finder=None,
         volume_serial_reader=None,
@@ -92,6 +103,14 @@ class InstallEngine:
         self._disk_writer_factory = disk_writer_factory or (
             lambda index: WindowsDiskWriter(index)
         )
+        self._volume_reader_factory = volume_reader_factory or (
+            lambda letter: WindowsVolumeReader(letter)
+        )
+        self._disk_reader_factory = disk_reader_factory or (
+            lambda index: WindowsDiskReader(index)
+        )
+        self._reader_injected = volume_reader_factory is not None or disk_reader_factory is not None
+        self._target_revalidator = target_revalidator
         self._letter_finder = letter_finder or DiskFormatter.find_partition_letters
         self._partition_offset_finder = partition_offset_finder or DiskFormatter.get_partition_offset
         self._volume_serial_reader = volume_serial_reader or DiskFormatter.get_volume_serial
@@ -139,27 +158,47 @@ class InstallEngine:
             ok, msg = self._validate()
             if not ok:
                 return self._fail(msg, 0.0)
-
-            self._update(InstallPhase.PARTITIONING, 0.05, "Partitioning target disk...")
-            ok, msg = self._partition()
-            if not ok:
-                return self._fail(msg, 0.1)
             if self._cancelled:
-                return self._fail("Cancelled after partitioning (disk is already partitioned).", 0.1)
+                return self._fail("Cancelled.", 0.0)
 
+            # Assemble BEFORE partitioning: an unsupported ISO, a missing
+            # kernel, a cancelled extraction, or a rootfs too large for
+            # the target must all fail with the target disk untouched.
             staging_dir = tempfile.mkdtemp(prefix="linuxinst_stage_")
-            efi_mount = _mount(self._efi_letter)
 
-            self._update(InstallPhase.EXTRACTING_OS, 0.15, "Extracting Linux OS from ISO...")
+            self._update(InstallPhase.EXTRACTING_OS, 0.05, "Extracting Linux OS from ISO...")
             ok, msg, _distro = self.fs_installer.assemble_rootfs(
                 self.iso_path, staging_dir,
                 progress_callback=lambda done, total: self.callback(
-                    self._phase, 0.15 + 0.3 * (done / total if total else 0),
+                    self._phase, 0.05 + 0.3 * (done / total if total else 0),
                     "Extracting root filesystem...",
                 ),
             )
             if not ok:
                 return self._fail(msg, 0.45)
+            if self._cancelled:
+                return self._fail("Cancelled (target disk untouched).", 0.05)
+
+            # Pre-partition fit check (config + swapfile are generated
+            # later; budget for them plus a safety margin).
+            staged = dir_size(staging_dir)
+            swap_bytes = max(0, self.install_config.swap_size_mb) * 1024 * 1024
+            planned_image = self._image_size_bytes()
+            if staged + swap_bytes + 512 * 1024 * 1024 > planned_image:
+                return self._fail(
+                    f"Extracted system ({staged / 2**30:.1f} GB) does not fit "
+                    f"the root partition ({planned_image / 2**30:.1f} GB). "
+                    "Nothing was erased; use a larger disk.", 0.35,
+                )
+
+            self._update(InstallPhase.PARTITIONING, 0.4, "Partitioning target disk...")
+            ok, msg = self._partition()
+            if not ok:
+                return self._fail(msg, 0.42)
+            if self._cancelled:
+                return self._fail("Cancelled after partitioning (disk is already partitioned).", 0.42)
+
+            efi_mount = _mount(self._efi_letter)
 
             self._update(InstallPhase.CONFIGURING, 0.5, "Configuring installed system...")
             self.root_uuid = str(uuid_module.uuid4())
@@ -170,6 +209,8 @@ class InstallEngine:
             grub.write_grub_cfg(Path(staging_dir) / "boot" / "grub", self.root_uuid)
             if self.install_config.swap_size_mb > 0:
                 self.fs_installer.create_swapfile(staging_dir, self.install_config.swap_size_mb)
+            if self._cancelled:
+                return self._fail("Cancelled before writing image (disk is already partitioned).", 0.5)
 
             self._update(InstallPhase.IMAGING, 0.6, "Creating ext4 image...")
             image_path = self._make_image_path()
@@ -217,6 +258,40 @@ class InstallEngine:
 
     # -- stages ------------------------------------------------------------------
 
+    def _revalidate_target(self) -> tuple[bool, str]:
+        """Re-resolve the selected disk immediately before use.
+
+        Disk indices can change when drives are swapped between the
+        user's selection and the install; the cached device must be
+        positively matched (serial first) or the install refuses.
+        Skipped off-Windows unless a revalidator was injected.
+        """
+        if self._target_revalidator is None and sys.platform != "win32":
+            return True, ""
+        if self._target_revalidator is not None:
+            fresh = self._target_revalidator(self.target_disk)
+        else:
+            try:
+                devices = DiskDetector().detect_all()
+            except Exception as exc:  # noqa: BLE001 - refuse rather than guess
+                return False, f"Could not re-check drives before installing: {exc}"
+            fresh = DiskDetector.rematch(devices, self.target_disk)
+        if fresh is None:
+            return False, (
+                "Refusing to install: the selected drive "
+                f"({self.target_disk.display_name}) is no longer present or "
+                "has changed. Re-select the target drive."
+            )
+        self.target_disk = fresh
+        if fresh.is_system or getattr(fresh, "system_detection_unknown", False):
+            return False, (
+                "Refusing to install: the re-checked target is (or may be) "
+                f"the system disk ({fresh.display_name})."
+            )
+        if fresh.index is None:
+            return False, "Refusing to install: re-checked target has no known disk index."
+        return True, ""
+
     def _validate(self) -> tuple[bool, str]:
         try:
             self.install_config.validate()
@@ -237,6 +312,15 @@ class InstallEngine:
                 "cannot be partitioned safely. On Windows, install the 'WMI' "
                 "package and retry."
             )
+        if getattr(self.target_disk, "system_detection_unknown", False):
+            return False, (
+                "Refusing to install: the system disk could not be positively "
+                "identified, so no target can be proven safe. Retry, or "
+                "ensure the 'WMI' package is installed on Windows."
+            )
+        ok, msg = self._revalidate_target()
+        if not ok:
+            return False, msg
         if self.boot_mode not in ("uefi", "bios", "hybrid"):
             return False, f"Unknown boot mode {self.boot_mode!r}."
 
@@ -245,6 +329,31 @@ class InstallEngine:
             return False, msg
         self.iso_info = self.iso_handler.analyze_iso(self.iso_path)
         iso_bytes = self.iso_info.size_bytes
+
+        if self.iso_info.arch and self.iso_info.arch != "x86_64":
+            return False, (
+                f"Unsupported ISO architecture {self.iso_info.arch!r}: "
+                "only x86_64 images are supported."
+            )
+        # Only refuse on positive evidence from a listing; "unknown"
+        # (no usable 7z listing) is left to the assembly stage's failure.
+        if getattr(self.iso_info, "layout_known", False) and not getattr(
+            self.iso_info, "has_squashfs", False
+        ):
+            return False, (
+                f"Unsupported ISO ({self.iso_info.display_name}): no squashfs "
+                "root filesystem found. Only squashfs-based live images "
+                "(Ubuntu/Debian-live/Arch-style) are supported. "
+                "Refusing before erasing anything; choose a supported ISO."
+            )
+
+        seven_zip = tools.find_7z()
+        version = tools.seven_zip_version(seven_zip) if seven_zip else None
+        if version is not None and version < (25, 1):
+            self._log(
+                "Warning: 7-Zip older than 25.01 detected — upgrade from "
+                "https://7-zip.org before extracting untrusted ISOs."
+            )
 
         if self.target_disk.size_bytes < 2 * 1024**3:
             return False, "Target disk must be at least 2 GB."
@@ -255,17 +364,19 @@ class InstallEngine:
             )
 
         # All tools are checked BEFORE anything destructive happens.
-        if not tools.find_7z():
+        if not seven_zip:
             return False, "7-Zip is required but was not found. Install it from https://7-zip.org"
-        if not tools.find_mkfs_ext4() and not tools.wsl_available():
+        if not tools.find_mkfs_ext4() and not tools.wsl_mkfs_available():
             return False, (
-                "mkfs.ext4 not found. Install e2fsprogs on Linux, or on Windows "
-                "install WSL2 and run: sudo apt install e2fsprogs"
+                "mkfs.ext4 not found (also probed inside WSL: wsl.exe alone "
+                "is not enough). Install e2fsprogs on Linux, or on Windows "
+                "install WSL2 and run: sudo apt install e2fsprogs squashfs-tools"
             )
-        if self.boot_mode == "bios" and not self._grub_factory().bios_assets_available():
+        if self.boot_mode in ("bios", "hybrid") and not self._grub_factory().bios_assets_available():
             return False, (
-                "BIOS boot requires bundled GRUB assets (i386-pc/boot.img + core.img). "
-                "Run setup_grub_assets.py and rebuild, or choose UEFI/Hybrid boot mode."
+                "BIOS/Hybrid boot requires bundled GRUB assets "
+                "(i386-pc/boot.img + core.img). Run setup_grub_assets.py and "
+                "rebuild, or choose UEFI boot mode. Refusing before erasing."
             )
 
         try:
@@ -298,7 +409,8 @@ class InstallEngine:
             self.target_disk, self.boot_mode, self.install_config, self._log,
         )
         if not ok:
-            return False, f"Partitioning failed: {output[:300]}"
+            # Tail, not head: diskpart's banner is first, its error is last.
+            return False, f"Partitioning failed: {output[-500:]}"
 
         try:
             letters = self._letter_finder(self.target_disk.index)
@@ -371,21 +483,23 @@ class InstallEngine:
     def _install_grub(self, staging_dir: str, efi_mount: str) -> tuple[bool, str]:
         grub = self._grub_factory()
         disk_writer = None
+        result: tuple[bool, str]
         try:
             if self.boot_mode in ("bios", "hybrid"):
                 if self._bios_offset is None:
                     if self.boot_mode == "bios":
                         self._bios_offset = 512
                     else:
-                        self._log("Warning: BIOS boot partition offset unknown; skipping BIOS sector write.")
-                if self._bios_offset is not None:
-                    try:
-                        disk_writer = self._disk_writer_factory(self.target_disk.index)
-                    except Exception as exc:  # noqa: BLE001
-                        if self.boot_mode == "bios":
-                            return False, f"Could not open disk for BIOS write: {exc}"
-                        self._log(f"Warning: BIOS write unavailable ({exc}); UEFI boot remains.")
-            return grub.install(
+                        return False, (
+                            "BIOS boot partition offset unknown; refusing to "
+                            "report a hybrid install whose legacy boot path "
+                            "was never written."
+                        )
+                try:
+                    disk_writer = self._disk_writer_factory(self.target_disk.index)
+                except Exception as exc:  # noqa: BLE001
+                    return False, f"Could not open disk for BIOS write: {exc}"
+            result = grub.install(
                 staging_dir, efi_mount, self.root_uuid,
                 disk_writer=disk_writer,
                 bios_offset=self._bios_offset or 512,
@@ -394,6 +508,73 @@ class InstallEngine:
             if disk_writer is not None:
                 try:
                     disk_writer.close()
+                except Exception as exc:  # noqa: BLE001
+                    # A failed flush means boot code may not be on disk.
+                    result = (False, f"Flush to disk failed after GRUB install: {exc}")
+        return result
+
+    def _readback_applies(self) -> bool:
+        """Raw read-back runs on Windows (real disks) or whenever a reader
+        factory was injected (tests/file-backed targets)."""
+        return self._reader_injected or sys.platform == "win32"
+
+    def _verify_root_readback(self, issues: list[str]) -> None:
+        if not self._readback_applies():
+            return
+        reader = None
+        try:
+            reader = self._volume_reader_factory(self._root_letter)
+            block = reader.read_at(1024, 120)
+            if len(block) < 120:
+                issues.append("Root partition read-back too short (no ext4 superblock)")
+                return
+            magic = block[56:58]
+            found_uuid = str(uuid_module.UUID(bytes=block[104:120]))
+            if magic != b"\x53\xef":
+                issues.append("Root partition read-back: ext4 magic missing (image not written?)")
+            elif found_uuid != self.root_uuid.lower():
+                issues.append(
+                    f"Root partition read-back: UUID {found_uuid} != installed {self.root_uuid}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"Could not read back root partition: {exc}")
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _verify_bios_readback(self, issues: list[str]) -> None:
+        if self._bios_offset is None:
+            issues.append("BIOS boot offset unknown; legacy boot path unverified")
+            return
+        if not self._readback_applies():
+            return
+        reader = None
+        try:
+            reader = self._disk_reader_factory(self.target_disk.index)
+            sector0 = reader.read_at(0, 512)
+            if len(sector0) < 512 or sector0[510:512] != b"\x55\xaa":
+                issues.append("BIOS read-back: MBR boot signature (0x55AA) missing")
+                return
+            grub = self._grub_factory()
+            assets_dir = getattr(grub, "assets_dir", None)
+            if assets_dir is not None:
+                core_path = Path(assets_dir) / "i386-pc" / "core.img"
+                if core_path.is_file():
+                    expected = core_path.read_bytes()
+                    got = reader.read_at(self._bios_offset, len(expected))
+                    if got != expected:
+                        issues.append("BIOS read-back: core.img on disk does not match installed asset")
+                else:
+                    issues.append("BIOS assets core.img missing; legacy boot unverified")
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"Could not read back BIOS boot sectors: {exc}")
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -406,9 +587,6 @@ class InstallEngine:
                 issues.append("EFI/Boot directory missing (no BOOTX64.EFI)")
             elif not any(p.suffix.upper() == ".EFI" for p in efi_boot.iterdir()):
                 issues.append("No .EFI boot file in EFI/Boot")
-        # In BIOS-only mode there is no ESP binary by design; boot.img/core.img
-        # were written to the disk sectors during the GRUB phase and the
-        # grub.cfg/kernel checks below cover the rest.
 
         cfg_path = Path(efi_mount) / "grub" / "grub.cfg"
         if not cfg_path.is_file():
@@ -421,6 +599,13 @@ class InstallEngine:
         if not (Path(staging_dir) / "etc" / "fstab").is_file():
             issues.append("/etc/fstab missing from assembled system")
 
+        # Read back what is actually on the target, not just staging:
+        # a truncated USB write or unwritten BIOS sectors must fail here.
+        self._verify_root_readback(issues)
+        if self.boot_mode in ("bios", "hybrid"):
+            self._verify_bios_readback(issues)
+
         if issues:
             return False, "; ".join(issues)
         return True, "Installation verified."
+

@@ -116,3 +116,52 @@ def test_cli_validates_flag_hostname_even_on_dry_run(tmp_path, monkeypatch):
                     "--timezone", "UTC", "--password-env", "INSTALLER_PW", "--assume-yes"])
     assert rc == 2
     assert FakeEngine.created == []
+
+
+def test_cli_flags_without_cli_flag_are_refused_not_gui():
+    assert main.main(["--iso", "x.iso", "--disk", "1"]) == 2
+
+
+def test_cli_eof_is_exit_2_not_traceback(tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, tmp_path)
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr(main, "_input", raise_eof)
+    rc = main.main([
+        "--cli", "--iso", _iso(tmp_path), "--hostname", "box1",
+        "--username", "alice", "--timezone", "UTC",
+        "--password-env", "INSTALLER_PW", "--assume-yes",
+    ])
+    assert rc == 2
+    assert FakeEngine.created == []
+
+
+def test_cli_refuses_system_unknown_disk(tmp_path, monkeypatch):
+    _patch_cli(
+        monkeypatch, tmp_path,
+        disks=[_disk(0, is_system=True), _disk(1, system_detection_unknown=True)],
+    )
+    rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1"] + FULL_ARGS[1:])
+    assert rc == 2
+    assert FakeEngine.created == []
+
+
+def test_check_passes_with_mkfs_probed_inside_wsl(monkeypatch):
+    monkeypatch.setattr(tools, "tool_status", lambda: {
+        "7z": "/usr/bin/7z", "mkfs.ext4": None, "wsl": "wsl.exe", "grub-mkimage": None,
+    })
+    monkeypatch.setattr(tools, "seven_zip_version", lambda exe=None: (25, 1))
+    monkeypatch.setattr(tools, "wsl_mkfs_available", lambda: "wsl.exe")
+    assert main.main(["--check"]) == 0
+
+
+def test_configure_logging_is_idempotent():
+    import logging
+
+    first_path = main.configure_logging()
+    count = len(logging.getLogger().handlers)
+    assert main.configure_logging() == first_path
+    assert len(logging.getLogger().handlers) == count
+    assert first_path.name == "installer.log"

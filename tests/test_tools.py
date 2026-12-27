@@ -37,3 +37,35 @@ def test_tool_status_shape():
 def test_find_mkfs_ext4_either_native_or_none():
     found = tools.find_mkfs_ext4()
     assert found is None or found.endswith("mkfs.ext4")
+
+
+def test_wsl_mkfs_probe_requires_command_inside_distro(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(tools, "wsl_available", lambda: "wsl.exe")
+    monkeypatch.setattr(
+        tools.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="/usr/sbin/mkfs.ext4\n", stderr=""),
+    )
+    assert tools.wsl_mkfs_available() == "wsl.exe"
+
+    monkeypatch.setattr(
+        tools.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+    assert tools.wsl_mkfs_available() is None
+
+
+def test_seven_zip_version_parsing(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        tools.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="7-Zip 25.01 (x64) : Copyright\n", stderr=""),
+    )
+    assert tools.seven_zip_version("7z") == (25, 1)
+    monkeypatch.setattr(
+        tools.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="no version here", stderr=""),
+    )
+    assert tools.seven_zip_version("7z") is None

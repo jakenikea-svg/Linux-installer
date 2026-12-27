@@ -20,9 +20,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid as uuid_module
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import tools
 from .validation import validate_settings
@@ -35,7 +36,7 @@ class InstallConfig:
     hostname: str = "linux"
     username: str = "user"
     full_name: str = "Linux User"
-    password: str = ""
+    password: str = field(default="", repr=False)
     timezone: str = "UTC"
     locale: str = "en_US.UTF-8"
     keyboard_layout: str = "us"
@@ -81,6 +82,53 @@ def _wsl_mkfs_script(staging_wsl: str, image_wsl: str, blocks: int, uuid: str, l
         f"-d \"$work/stage\" \"$work/root.img\" {int(blocks)}; "
         f"cp -a \"$work/root.img\" {shlex.quote(image_wsl)}"
     )
+
+
+def _ensure_real_dir(path: str) -> str:
+    """Return ``path`` as a real directory inside the staging tree.
+
+    A crafted squashfs can plant a symlink (e.g. ``etc -> /host/path``);
+    writing config through it while elevated would overwrite host files.
+    Symlinked/non-directory entries are replaced with a real directory.
+    """
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+        os.unlink(path)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _remove_link(path: str) -> None:
+    """Unlink ``path`` if it is a symlink, so open()/copy2() cannot be
+    redirected outside the staging tree (they follow destination links)."""
+    if os.path.islink(path):
+        os.unlink(path)
+
+
+def hash_password(password: str) -> str | None:
+    """SHA-512-crypt hash of ``password``, or None if no hashing tool is
+    available on this host. The plaintext is never baked into the image
+    when a hash can be produced."""
+    try:  # POSIX hosts (and the WSL/Linux dev path)
+        import crypt
+
+        hashed = crypt.crypt(password, crypt.mksalt(crypt.METHOD_SHA512))
+        return hashed if hashed and hashed.startswith("$6$") else None
+    except Exception:  # noqa: BLE001 - fall through to openssl
+        pass
+    openssl = shutil.which("openssl")
+    if openssl:
+        try:
+            result = subprocess.run(
+                [openssl, "passwd", "-6", "-stdin"],
+                input=password + "\n", capture_output=True, text=True, timeout=30,
+            )
+            for line in (result.stdout or "").splitlines():
+                line = line.strip()
+                if line.startswith("$6$"):
+                    return line
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
 
 
 def dir_size(path: str) -> int:
@@ -186,20 +234,103 @@ class FilesystemInstaller:
 
     # -- assembly ----------------------------------------------------------------
 
+    def _run_cancellable(
+        self, cmd: list[str], timeout: int = 3600
+    ) -> tuple[int, str, str, bool, bool]:
+        """Run ``cmd`` capturing output, honouring cancellation promptly.
+
+        Returns (returncode, stdout, stderr, cancelled, timed_out).
+        Uses communicate(timeout=…) retries so output is drained
+        continuously (no pipe deadlock) while still polling the cancel flag.
+        """
+        start = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+        except OSError:
+            raise
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.25)
+                return proc.returncode or 0, out or "", err or "", False, False
+            except subprocess.TimeoutExpired:
+                if self._check_cancelled():
+                    proc.kill()
+                    try:
+                        out, err = proc.communicate(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        out, err = "", ""
+                    return proc.returncode or 0, out or "", err or "", True, False
+                if time.monotonic() - start > timeout:
+                    proc.kill()
+                    try:
+                        out, err = proc.communicate(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        out, err = "", ""
+                    return proc.returncode or 0, out or "", err or "", False, True
+                continue
+
     def _run_7z(self, seven_zip: str, artifact: str, out_dir: str) -> tuple[bool, str]:
         try:
-            result = subprocess.run(
+            rc, out, err, cancelled, timed_out = self._run_cancellable(
                 [seven_zip, "x", artifact, f"-o{out_dir}", "-y", "-aoa"],
-                capture_output=True, text=True, timeout=3600,
             )
-        except subprocess.TimeoutExpired:
-            return False, f"7-Zip extraction timed out: {os.path.basename(artifact)}"
         except OSError as exc:
             return False, f"7-Zip failed to run: {exc}"
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()[-300:]
+        if cancelled:
+            return False, "Cancelled during extraction."
+        if timed_out:
+            return False, f"7-Zip extraction timed out: {os.path.basename(artifact)}"
+        if rc != 0:
+            detail = (err or out or "").strip()[-300:]
             return False, f"7-Zip extraction failed for {os.path.basename(artifact)}: {detail}"
         return True, ""
+
+    def _extract_squashfs(self, squashfs_path: str, staging_dir: str) -> tuple[bool, str]:
+        """Extract the squashfs rootfs.
+
+        On Windows, host 7-Zip extracting onto NTFS mangles POSIX
+        symlinks/permissions/device nodes *at extraction time* — too late
+        for the WSL copy in create_ext4_image to undo. When WSL provides
+        ``unsquashfs``, extract there into WSL-native storage instead and
+        copy the faithful tree back; fall back to host 7-Zip otherwise.
+        """
+        wsl = tools.wsl_command_available("unsquashfs") if sys.platform == "win32" else None
+        if wsl:
+            try:
+                artifact_wsl = tools.win_path_to_wsl(squashfs_path)
+                staging_wsl = tools.win_path_to_wsl(staging_dir)
+            except ValueError:
+                artifact_wsl = staging_wsl = None  # UNC/relative: use host 7z
+            if artifact_wsl and staging_wsl:
+                script = (
+                    "set -e; "
+                    "work=\"$HOME/.cache/linux-os-installer/extract\"; "
+                    "rm -rf \"$work\"; mkdir -p \"$work/stage\"; "
+                    f"unsquashfs -quiet -f -dest \"$work/stage\" {shlex.quote(artifact_wsl)}; "
+                    f"mkdir -p {shlex.quote(staging_wsl)}; "
+                    f"cp -a \"$work/stage/.\" {shlex.quote(staging_wsl)}/"
+                )
+                wsl = tools.wsl_command_available("unsquashfs")
+                try:
+                    rc, out, err, cancelled, timed_out = self._run_cancellable(
+                        [wsl, "-e", "sh", "-lc", script],
+                    )
+                except OSError as exc:
+                    return False, f"WSL unsquashfs failed to run: {exc}"
+                if cancelled:
+                    return False, "Cancelled during extraction."
+                if timed_out:
+                    return False, "unsquashfs extraction timed out."
+                if rc != 0:
+                    detail = (err or out or "").strip()[-300:]
+                    return False, f"unsquashfs extraction failed: {detail}"
+                return True, ""
+        seven_zip = tools.find_7z()
+        if not seven_zip:
+            return False, "7-Zip is required but was not found. Install it from https://7-zip.org"
+        return self._run_7z(seven_zip, squashfs_path, staging_dir)
 
     def assemble_rootfs(
         self,
@@ -239,13 +370,17 @@ class FilesystemInstaller:
             if self._check_cancelled():
                 return False, "Cancelled.", distro_type
             self._log(f"Extracting root filesystem from {os.path.basename(squashfs_path)}...")
-            ok, msg = self._run_7z(seven_zip, squashfs_path, staging_dir)
+            ok, msg = self._extract_squashfs(squashfs_path, staging_dir)
             if not ok:
                 return False, msg, distro_type
             if progress_callback:
                 progress_callback(1, 1)
+            if self._check_cancelled():
+                return False, "Cancelled.", distro_type
 
             ok, msg = self.setup_kernel(iso_temp, staging_dir, distro_type)
+            if ok and self._check_cancelled():
+                return False, "Cancelled.", distro_type
             if not ok:
                 return False, msg, distro_type
             return True, "Root filesystem assembled.", distro_type
@@ -275,13 +410,14 @@ class FilesystemInstaller:
         if not kernel_src or not initrd_src:
             kernel_src, initrd_src = self.find_kernel_initrd(iso_root)
 
-        boot_dir = os.path.join(staging_dir, "boot")
-        os.makedirs(boot_dir, exist_ok=True)
+        boot_dir = _ensure_real_dir(os.path.join(staging_dir, "boot"))
         if not kernel_src or not os.path.isfile(kernel_src):
             return False, "Could not find a kernel (vmlinuz) in the ISO."
         if not initrd_src or not os.path.isfile(initrd_src):
             return False, "Could not find an initrd in the ISO."
 
+        for dest in ("vmlinuz", "initrd.img"):
+            _remove_link(os.path.join(boot_dir, dest))
         shutil.copy2(kernel_src, os.path.join(boot_dir, "vmlinuz"))
         shutil.copy2(initrd_src, os.path.join(boot_dir, "initrd.img"))
         self._log("Installed kernel and initrd to /boot.")
@@ -299,8 +435,10 @@ class FilesystemInstaller:
         # Validate the UUID we are about to bake into fstab/GRUB.
         root_uuid = str(uuid_module.UUID(str(root_uuid)))
 
-        etc = os.path.join(staging_dir, "etc")
-        os.makedirs(etc, exist_ok=True)
+        etc = _ensure_real_dir(os.path.join(staging_dir, "etc"))
+        if efi_uuid:
+            _ensure_real_dir(os.path.join(staging_dir, "boot", "efi"))
+        self._de_liveify(staging_dir, etc)
 
         fstab_lines = [
             "# /etc/fstab - generated by Linux OS Installer",
@@ -312,6 +450,8 @@ class FilesystemInstaller:
             fstab_lines.append("/swapfile none swap sw 0 0")
         fstab_lines.append("tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0")
         fstab_lines.append("")
+        for _name in ("fstab", "hostname", "hosts", "vconsole.conf", "timezone"):
+            _remove_link(os.path.join(etc, _name))
         with open(os.path.join(etc, "fstab"), "w") as fh:
             fh.write("\n".join(fstab_lines))
 
@@ -322,8 +462,9 @@ class FilesystemInstaller:
             fh.write(f"127.0.1.1\t{config.hostname}\n")
             fh.write("\n::1\t\tlocalhost ip6-localhost ip6-loopback\n")
 
-        default_dir = os.path.join(etc, "default")
-        os.makedirs(default_dir, exist_ok=True)
+        default_dir = _ensure_real_dir(os.path.join(etc, "default"))
+        for _name in ("locale", "keyboard"):
+            _remove_link(os.path.join(default_dir, _name))
         with open(os.path.join(default_dir, "locale"), "w") as fh:
             fh.write(f"LANG={config.locale}\n")
 
@@ -365,24 +506,68 @@ class FilesystemInstaller:
 
         self._log("System configuration generated.")
 
-    def _setup_network(self, staging_dir: str, config: InstallConfig):
-        nm_dir = os.path.join(staging_dir, "etc", "NetworkManager", "system-connections")
-        os.makedirs(nm_dir, exist_ok=True)
-        conn_path = os.path.join(nm_dir, "wired-auto.nmconnection")
-        with open(conn_path, "w") as fh:
-            fh.write(
-                "[connection]\nid=Wired Auto\ntype=ethernet\nautoconnect=true\n\n"
-                "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n"
-            )
-        try:
-            os.chmod(conn_path, 0o600)  # NetworkManager ignores looser modes
-        except OSError:
-            pass
+    def _de_liveify(self, staging_dir: str, etc: str) -> None:
+        """Strip identity a live image must not clone onto an installed
+        system: machine-id (regenerated by systemd when uninitialized)
+        and any pre-generated SSH host keys."""
+        for rel in (("etc", "machine-id"), ("var", "lib", "dbus", "machine-id")):
+            path = os.path.join(staging_dir, *rel)
+            if os.path.islink(path):
+                continue  # dbus id usually links to /etc/machine-id
+            if os.path.isfile(path):
+                try:
+                    with open(path, "w") as fh:
+                        fh.write("uninitialized\n")
+                except OSError:
+                    pass
+        ssh_dir = os.path.join(etc, "ssh")
+        if os.path.isdir(ssh_dir) and not os.path.islink(ssh_dir):
+            for entry in os.listdir(ssh_dir):
+                if entry.startswith("ssh_host_"):
+                    try:
+                        os.unlink(os.path.join(ssh_dir, entry))
+                    except OSError:
+                        pass
 
-        network_dir = os.path.join(staging_dir, "etc", "systemd", "network")
-        os.makedirs(network_dir, exist_ok=True)
-        with open(os.path.join(network_dir, "20-wired.network"), "w") as fh:
-            fh.write("[Match]\nName=en*\n\n[Network]\nDHCP=yes\n")
+    def _service_enabled(self, staging_dir: str, unit: str) -> bool:
+        wants = os.path.join(
+            staging_dir, "etc", "systemd", "system", "multi-user.target.wants", unit,
+        )
+        return os.path.lexists(wants)
+
+    def _setup_network(self, staging_dir: str, config: InstallConfig):
+        # Configure whichever stack this image actually enables; writing
+        # both NetworkManager and networkd config invites them to fight
+        # over the same interfaces. If neither is detectable, default to
+        # NetworkManager (the historical behaviour for live images).
+        nm_enabled = self._service_enabled(staging_dir, "NetworkManager.service")
+        nd_enabled = self._service_enabled(staging_dir, "systemd-networkd.service")
+        if not nm_enabled and not nd_enabled:
+            nm_enabled = True
+        if nm_enabled:
+            nm_dir = _ensure_real_dir(
+                os.path.join(staging_dir, "etc", "NetworkManager", "system-connections")
+            )
+            conn_path = os.path.join(nm_dir, "wired-auto.nmconnection")
+            _remove_link(conn_path)
+            with open(conn_path, "w") as fh:
+                fh.write(
+                    "[connection]\n"
+                    f"id=Wired Auto\nuuid={uuid_module.uuid4()}\ntype=ethernet\nautoconnect=true\n\n"
+                    "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n"
+                )
+            try:
+                os.chmod(conn_path, 0o600)  # NetworkManager ignores looser modes
+            except OSError:
+                pass
+        if nd_enabled:
+            network_dir = _ensure_real_dir(
+                os.path.join(staging_dir, "etc", "systemd", "network")
+            )
+            net_path = os.path.join(network_dir, "20-wired.network")
+            _remove_link(net_path)
+            with open(net_path, "w") as fh:
+                fh.write("[Match]\nName=en*\n\n[Network]\nDHCP=yes\n")
 
     def _setup_user(self, staging_dir: str, config: InstallConfig):
         """First-boot user creation. Every interpolated value is shell-quoted;
@@ -392,22 +577,40 @@ class FilesystemInstaller:
     def setup_user(self, staging_dir: str, config: InstallConfig):
         if not config.username:
             return
-        script_dir = os.path.join(staging_dir, "opt", "linux-installer")
-        os.makedirs(script_dir, exist_ok=True)
+        script_dir = _ensure_real_dir(os.path.join(staging_dir, "opt", "linux-installer"))
 
         user_q = shlex.quote(config.username)
         name_q = shlex.quote(config.full_name or config.username)
-        pass_q = shlex.quote(config.password)
+        # Never bake the plaintext password into the image: store only a
+        # SHA-512-crypt hash in a root-only (0600) script. If this host has
+        # no hashing tool, fall back to chpasswd with the plaintext — but
+        # still 0600, deleted by trap on any exit path.
+        pw_hash = hash_password(config.password) if config.password else None
+        if pw_hash:
+            set_pw = f"usermod -p {shlex.quote(pw_hash)} -- {user_q}"
+        elif config.password:
+            set_pw = f"printf '%s:%s\\n' {user_q} {shlex.quote(config.password)} | chpasswd"
+        else:
+            set_pw = "true"
+        home_q = shlex.quote(f"/home/{config.username}")
         script = f"""#!/bin/bash
 # First-boot setup - created by Linux OS Installer. Self-deleting.
 set -e
+trap 'rm -f -- /opt/linux-installer/firstboot.sh' EXIT
 
+# Create the account if needed, then ALWAYS set the requested password:
+# live images ship a pre-existing live user, and skipping the password
+# step for it would silently keep the live credentials.
 if ! id -u {user_q} > /dev/null 2>&1; then
-    useradd -m -s /bin/bash -c {name_q} -- {user_q}
-    printf '%s:%s\\n' {user_q} {pass_q} | chpasswd
-    usermod -aG sudo,adm,cdrom,dip,plugdev -- {user_q} 2>/dev/null || true
-    usermod -aG wheel -- {user_q} 2>/dev/null || true
+    useradd -m -s /bin/bash -c {name_q} -- {user_q} || true
 fi
+{set_pw}
+if [ ! -d {home_q} ]; then
+    mkdir -p {home_q} || true
+    chown {user_q}:{user_q} {home_q} 2>/dev/null || true
+fi
+usermod -aG sudo,adm,cdrom,dip,plugdev -- {user_q} 2>/dev/null || true
+usermod -aG wheel -- {user_q} 2>/dev/null || true
 
 # Prepare the swapfile referenced from /etc/fstab
 if [ -f /swapfile ]; then
@@ -418,27 +621,29 @@ fi
 update-initramfs -u 2>/dev/null || dracut --force 2>/dev/null || true
 
 systemctl disable linux-firstboot.service 2>/dev/null || true
-rm -f -- /opt/linux-installer/firstboot.sh
 """
         setup_path = os.path.join(script_dir, "firstboot.sh")
+        _remove_link(setup_path)
         with open(setup_path, "w") as fh:
             fh.write(script)
         try:
-            os.chmod(setup_path, 0o755)
+            os.chmod(setup_path, 0o600)  # contains a password hash: root-only
         except OSError:
             pass
 
-        service_dir = os.path.join(staging_dir, "etc", "systemd", "system")
-        os.makedirs(service_dir, exist_ok=True)
-        with open(os.path.join(service_dir, "linux-firstboot.service"), "w") as fh:
+        service_dir = _ensure_real_dir(os.path.join(staging_dir, "etc", "systemd", "system"))
+        svc_path = os.path.join(service_dir, "linux-firstboot.service")
+        _remove_link(svc_path)
+        with open(svc_path, "w") as fh:
             fh.write(
                 "[Unit]\nDescription=Linux Installer First Boot Setup\nAfter=network.target\n\n"
                 "[Service]\nType=oneshot\nExecStart=/opt/linux-installer/firstboot.sh\nRemainAfterExit=yes\n\n"
                 "[Install]\nWantedBy=multi-user.target\n"
             )
-        wants_dir = os.path.join(service_dir, "multi-user.target.wants")
-        os.makedirs(wants_dir, exist_ok=True)
+        wants_dir = _ensure_real_dir(os.path.join(service_dir, "multi-user.target.wants"))
         link_path = os.path.join(wants_dir, "linux-firstboot.service")
+        if os.path.islink(link_path):
+            os.unlink(link_path)
         if not os.path.lexists(link_path):
             try:
                 os.symlink("/etc/systemd/system/linux-firstboot.service", link_path)
@@ -451,6 +656,7 @@ rm -f -- /opt/linux-installer/firstboot.sh
         if size_mb <= 0:
             raise ValueError("swapfile size must be positive.")
         path = os.path.join(staging_dir, "swapfile")
+        _remove_link(path)
         with open(path, "wb") as fh:
             fh.truncate(size_mb * 1024 * 1024)
         return path
@@ -502,13 +708,15 @@ rm -f -- /opt/linux-installer/firstboot.sh
 
         self._log("Creating ext4 root image (this can take a while)...")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-        except subprocess.TimeoutExpired:
-            return False, "mkfs.ext4 timed out."
+            rc, out, err, cancelled, timed_out = self._run_cancellable(cmd)
         except OSError as exc:
             return False, f"Failed to run mkfs.ext4: {exc}"
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()[-300:]
+        if cancelled:
+            return False, "Cancelled while creating ext4 image."
+        if timed_out:
+            return False, "mkfs.ext4 timed out."
+        if rc != 0:
+            detail = (err or out or "").strip()[-300:]
             return False, f"mkfs.ext4 failed: {detail}"
         self._log(f"ext4 image created ({root_uuid}).")
         return True, root_uuid

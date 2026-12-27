@@ -82,7 +82,7 @@ jobs:
           test -f assets/grub/i386-pc/core.img
 
       - name: Upload GRUB assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: grub-assets
           path: assets/grub
@@ -124,7 +124,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "exe --version failed with exit code $($p.ExitCode)" }
 
       - name: Upload .exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LinuxOSInstaller-exe
           path: dist\LinuxOSInstaller.exe

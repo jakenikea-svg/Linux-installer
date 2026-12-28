@@ -375,7 +375,7 @@ class InstallEngine:
         if self.boot_mode in ("bios", "hybrid") and not self._grub_factory().bios_assets_available():
             return False, (
                 "BIOS/Hybrid boot requires bundled GRUB assets "
-                "(i386-pc/boot.img + core.img). Run setup_grub_assets.py and "
+                "(i386-pc/boot.img + core.img). Run scripts/setup_grub_assets.py and "
                 "rebuild, or choose UEFI boot mode. Refusing before erasing."
             )
 
@@ -608,4 +608,3 @@ class InstallEngine:
         if issues:
             return False, "; ".join(issues)
         return True, "Installation verified."
-

@@ -157,7 +157,7 @@ class GrubInstaller:
         if located is None:
             return False, (
                 "No GRUB EFI binary found (not in bundled assets and not in "
-                "the extracted system). Run setup_grub_assets.py and rebuild, "
+                "the extracted system). Run scripts/setup_grub_assets.py and rebuild, "
                 "or use an ISO that ships grubx64.efi."
             )
 
@@ -240,7 +240,7 @@ class GrubInstaller:
         if not boot_img.is_file() or not core_img.is_file():
             return False, (
                 "BIOS GRUB assets (i386-pc/boot.img, core.img) not found. "
-                "Run setup_grub_assets.py on Linux and rebuild."
+                "Run scripts/setup_grub_assets.py on Linux and rebuild."
             )
         if writer is None:
             return False, "BIOS GRUB install requires a raw disk writer."
@@ -252,7 +252,7 @@ class GrubInstaller:
         except ValueError as exc:
             return False, (
                 f"Could not patch GRUB BIOS boot code for offset {bios_offset}: {exc} "
-                "Regenerate assets with setup_grub_assets.py."
+                "Regenerate assets with scripts/setup_grub_assets.py."
             )
         writer.write_at(0, boot_code)
         writer.write_at(bios_offset, core_code)

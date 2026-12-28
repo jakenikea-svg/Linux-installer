@@ -14,9 +14,12 @@ Unsupported ISO layouts (no squashfs rootfs) fail explicitly instead of
 copying live-media contents and calling it an install.
 """
 
+import hashlib
 import os
+import secrets
 import shlex
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -104,31 +107,113 @@ def _remove_link(path: str) -> None:
         os.unlink(path)
 
 
-def hash_password(password: str) -> str | None:
-    """SHA-512-crypt hash of ``password``, or None if no hashing tool is
-    available on this host. The plaintext is never baked into the image
-    when a hash can be produced."""
-    try:  # POSIX hosts (and the WSL/Linux dev path)
-        import crypt
+# -- SHA-512-crypt (pure Python) -------------------------------------------
+#
+# ``crypt`` is deprecated (Python 3.12) and removed (Python 3.13), and the
+# openssl fallback needed an external binary. This is the sha512crypt
+# algorithm (Drepper spec / glibc libxcrypt), verified byte-for-byte against
+# libcrypt and passlib.
 
-        hashed = crypt.crypt(password, crypt.mksalt(crypt.METHOD_SHA512))
-        return hashed if hashed and hashed.startswith("$6$") else None
-    except Exception:  # noqa: BLE001 - fall through to openssl
-        pass
-    openssl = shutil.which("openssl")
-    if openssl:
-        try:
-            result = subprocess.run(
-                [openssl, "passwd", "-6", "-stdin"],
-                input=password + "\n", capture_output=True, text=True, timeout=30,
-            )
-            for line in (result.stdout or "").splitlines():
-                line = line.strip()
-                if line.startswith("$6$"):
-                    return line
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-    return None
+_SHA512_B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+# Final digest byte order for sha512crypt encoding.
+_SHA512_ORDER = (
+    42, 21, 0, 1, 43, 22, 23, 2, 44, 45, 24, 3, 4, 46, 25, 26, 5, 47,
+    48, 27, 6, 7, 49, 28, 29, 8, 50, 51, 30, 9, 10, 52, 31, 32, 11, 53,
+    54, 33, 12, 13, 55, 34, 35, 14, 56, 57, 36, 15, 16, 58, 37, 38, 17,
+    59, 60, 39, 18, 19, 61, 40, 41, 20, 62,
+)
+
+
+def _crypt_b64_encode(digest: bytes) -> str:
+    data = bytes(digest[i] for i in _SHA512_ORDER)
+    out = []
+    for i in range(0, 63, 3):
+        n = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)
+        for shift in (0, 6, 12, 18):
+            out.append(_SHA512_B64[(n >> shift) & 0x3F])
+    last = digest[63]
+    out.append(_SHA512_B64[last & 0x3F])
+    out.append(_SHA512_B64[last >> 6])
+    return "".join(out)
+
+
+def _replicate(chunk: bytes, length: int) -> bytes:
+    """Repeat ``chunk`` and truncate so the result is ``length`` bytes."""
+    if length <= 0:
+        return b""
+    full, rem = divmod(length, len(chunk))
+    return chunk * full + chunk[:rem]
+
+
+def sha512_crypt(password: str, salt: str, rounds: int = 5000) -> str:
+    """SHA-512-crypt hash in ``$6$salt$hash`` form (sha512crypt spec)."""
+    pw = password.encode("utf-8")
+    salt_b = salt.encode("utf-8")[:16]  # libcrypt caps the salt at 16 chars
+    phr = len(pw)
+
+    # Alternate digest: phrase + salt + phrase.
+    result = hashlib.sha512(pw + salt_b + pw).digest()
+
+    # Main work: phrase + salt, alternate sum replicated across the phrase
+    # length, then the bit-length loop (1-bit -> alternate sum, 0-bit ->
+    # phrase).
+    ctx = hashlib.sha512()
+    ctx.update(pw)
+    ctx.update(salt_b)
+    ctx.update(_replicate(result, phr))
+    n = phr
+    while n > 0:
+        if n & 1:
+            ctx.update(result)
+        else:
+            ctx.update(pw)
+        n >>= 1
+    result = ctx.digest()  # intermediate result
+
+    # P bytes: SHA512 of the phrase repeated phr_size times, replicated to
+    # exactly phr_size bytes (this is what the rounds append).
+    p_bytes = _replicate(hashlib.sha512(pw * phr).digest(), phr)
+
+    # S bytes: SHA512 of the salt repeated (16 + result[0]) times, truncated
+    # to the salt length.
+    sctx = hashlib.sha512()
+    for _ in range(16 + result[0]):
+        sctx.update(salt_b)
+    s_bytes = sctx.digest()[: len(salt_b)]
+
+    for i in range(rounds):
+        r = hashlib.sha512()
+        if i & 1:
+            r.update(p_bytes)
+        else:
+            r.update(result)
+        if i % 3:
+            r.update(s_bytes)
+        if i % 7:
+            r.update(p_bytes)
+        if i & 1:
+            r.update(result)
+        else:
+            r.update(p_bytes)
+        result = r.digest()
+    return "$6$" + salt_b.decode("ascii") + "$" + _crypt_b64_encode(result)
+
+
+def _random_salt(length: int = 16) -> str:
+    alphabet = "./" + string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def hash_password(password: str) -> str | None:
+    """SHA-512-crypt hash of ``password``, or None if ``password`` is empty.
+
+    Implemented in pure Python (``crypt`` is deprecated since Python 3.12
+    and removed in 3.13), matching glibc/libxcrypt byte-for-byte. The
+    plaintext is never baked into the image.
+    """
+    if not password:
+        return None
+    return sha512_crypt(password, _random_salt())
 
 
 def dir_size(path: str) -> int:

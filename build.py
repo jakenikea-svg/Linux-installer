@@ -10,7 +10,7 @@ Usage:
 
 Notes:
   * Bundled GRUB assets (assets/grub/grubx64.efi ...) are included when
-    present. Generate them first with setup_grub_assets.py on Linux;
+    present. Generate them first with scripts/setup_grub_assets.py on Linux;
     without them the installer falls back to the ISO's own GRUB binaries.
   * On Windows the exe is built with --uac-admin so it always starts
     elevated instead of relying on "Run as administrator".
@@ -27,7 +27,7 @@ PROJECT = Path(__file__).resolve().parent
 APP_NAME = "LinuxOSInstaller"
 ASSETS = PROJECT / "assets"
 sys.path.insert(0, str(PROJECT))
-APP_VERSION = "2.0.0"
+APP_VERSION = "unknown"
 try:
     from src import __version__ as APP_VERSION
 except Exception:  # noqa: BLE001 - build must not fail on version lookup
@@ -65,7 +65,7 @@ def build(onefile=False, console=False, require_grub_assets=False):
     grub_efi = ASSETS / "grub" / "grubx64.efi"
     if require_grub_assets and not grub_efi.is_file():
         print("\nBUILD FAILED: --require-grub-assets set but assets/grub/grubx64.efi is missing.")
-        print("Generate assets on Linux first: python setup_grub_assets.py")
+        print("Generate assets on Linux first: python scripts/setup_grub_assets.py")
         sys.exit(2)
     if ASSETS.exists() and any(ASSETS.iterdir()):
         separator = os.pathsep  # ';' on Windows, ':' on POSIX
@@ -74,7 +74,7 @@ def build(onefile=False, console=False, require_grub_assets=False):
             print(f"  Including bundled GRUB assets from {ASSETS}")
         else:
             print("  WARNING: assets/grub/grubx64.efi not found — the exe will rely on")
-            print("           each ISO's own GRUB binaries. Run setup_grub_assets.py to bundle GRUB.")
+            print("           each ISO's own GRUB binaries. Run scripts/setup_grub_assets.py to bundle GRUB.")
 
     hidden = [
         "psutil",

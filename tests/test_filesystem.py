@@ -406,3 +406,35 @@ def test_network_nm_uuid_and_networkd_only_selection(installer, tmp_path):
     installer.generate_system_config(str(staging2), config, ROOT_UUID)
     assert (staging2 / "etc" / "systemd" / "network" / "20-wired.network").exists()
     assert not (staging2 / "etc" / "NetworkManager" / "system-connections" / "wired-auto.nmconnection").exists()
+
+
+def test_sha512_crypt_known_vectors():
+    # Drepper sha512crypt spec vectors (verified against glibc crypt).
+    from src.core.filesystem import sha512_crypt
+
+    assert sha512_crypt("Hello world!", "saltstring") == (
+        "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+    )
+    assert sha512_crypt("password", "salt") == (
+        "$6$salt$IxDD3jeSOb5eB1CX5LBsqZFVkJdido3OUILO5Ifz5iwMuTS4XMS130MTSuDDl3aCI6WouIL9AjRbLCelDCy.g."
+    )
+    assert sha512_crypt("password123", "abcdefghijklmnop") == (
+        "$6$abcdefghijklmnop$d7uhpfHrIKSLTOzTKRLBboNGOi5oZOHPPjFPcu09gKhzbhQta8CHqSzotrcYTTUT8uGNjizJQjyydMajlq7QV1"
+    )
+
+
+def test_sha512_crypt_salt_is_truncated_to_16():
+    from src.core.filesystem import sha512_crypt
+
+    assert sha512_crypt("pw", "abcdefghijklmnopqrs") == sha512_crypt("pw", "abcdefghijklmnop")
+
+
+def test_hash_password_pure_python_no_crypt_module():
+    from src.core import filesystem
+
+    hashed = filesystem.hash_password("password123")
+    assert hashed is not None and hashed.startswith("$6$")
+    assert filesystem.hash_password("") is None
+    # Deterministic re-hash of the same salt matches (round-trip sanity).
+    salt = hashed.split("$")[2]
+    assert filesystem.sha512_crypt("password123", salt) == hashed

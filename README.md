@@ -1,8 +1,31 @@
 # Linux OS Installer
 
+[![CI + Release](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml/badge.svg)](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/jakenikea-svg/Linux-installer)](https://github.com/jakenikea-svg/Linux-installer/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Installs Linux from an ISO directly onto a drive** — USB stick, external HDD/SSD, SD card. It extracts the OS, builds a real ext4 filesystem, writes it to the target's root partition, and installs GRUB — like a proper OS installer, not a bootable-USB maker.
 
 > ⚠️ **This tool erases the target disk completely.** Your system disk is detected and locked out of the target list, but double-check the drive you select. Back up anything you care about first.
+
+## Download
+
+Prebuilt Windows binaries and source archives are published as GitHub Releases:
+
+- **[Latest versioned release](https://github.com/jakenikea-svg/Linux-installer/releases/latest)** — `LinuxOSInstaller.exe` plus the auto-generated **Source code (zip / tar.gz)** archives.
+- **[Rolling `latest` release](https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest)** — refreshed on every green build of `main`.
+
+Every shipped exe is built by CI with bundled GRUB assets (`--require-grub-assets`), passes lint + the full test suite on Linux **and** Windows first, and is smoke-tested (`--version` must exit 0) before publishing. The build is unsigned, so Windows SmartScreen may warn — choose *More info → Run anyway*.
+
+## Features
+
+- Real **ext4 root filesystem** built from the ISO's squashfs rootfs and raw-written to the target — symlinks and POSIX permissions preserved (no NTFS root, no mangled metadata)
+- **Fail-closed safety**: system disk locked out everywhere (GPT system partition + `%SystemDrive%` detection); if the system disk cannot be positively identified, *all* drives lock; unknown disk indexes refused; the selected drive is re-matched by serial right before partitioning
+- **Preflight before destructive work**: admin rights, 7-Zip (version-checked), `mkfs.ext4` (native or probed inside WSL2), temp space, ISO architecture/layout — and the rootfs is extracted and size-checked *before* the target is erased
+- **Honest verification**: the installed drive is read back (ext4 superblock + UUID, MBR signature and `core.img` bytes, ESP contents, kernel/fstab in the image) — verification failure means the install reports failure
+- **No plaintext secrets in the image**: first-boot stores only a SHA-512-crypt hash of your password (pure-Python hashing, no `crypt` module); machine-id reset, pre-generated SSH host keys removed
+- Real **GRUB installation** for UEFI, BIOS and Hybrid boot (patched `boot.img`/`core.img` for the actual disk layout, signed-shim preference for Secure Boot ISOs)
+- 7-step **GUI wizard** (ttkbootstrap) and a scriptable **CLI** with exit codes, `--dry-run` and `--check`
 
 ## How it works
 
@@ -34,23 +57,6 @@ ISOs without a squashfs rootfs (e.g. Fedora's netinstall-style images) now fail 
 - A target drive of **8 GB or more recommended** (the extracted system is much larger than the ISO; the installer hard-refuses disks under 2 GB or smaller than the ISO + 2 GB, and checks the extracted size against the planned root partition before erasing)
 - Python 3.10+ only if you run/build from source
 
-## Getting the .exe
-
-### GitHub Actions (easiest)
-
-1. Open the **Actions** tab of this repository and wait for the latest run of *CI + Build Windows .exe* to go green (it runs lint + tests first, then builds).
-2. Open the run and download the **`LinuxOSInstaller-exe`** artifact — that's `LinuxOSInstaller.exe`.
-
-### Build it yourself (Windows)
-
-```cmd
-pip install -r requirements-build.txt
-python build.py --onefile
-:: Output: dist\LinuxOSInstaller.exe
-```
-
-CI generates the bundled GRUB assets on Linux (`setup_grub_assets.py`, needs `grub-efi-amd64-bin` + `grub-pc-bin`), passes them to the Windows build job, and **fails the build if they are missing** (`build.py --require-grub-assets`) — a shipped exe always carries a bootloader. BIOS and Hybrid modes require these assets; without them the installer refuses those modes before erasing anything (UEFI mode falls back to each ISO's own GRUB binaries).
-
 ## Usage
 
 ### GUI
@@ -73,9 +79,21 @@ Exit codes: `0` success · `1` install/dependency failure · `2` usage/validatio
 
 - **Hybrid** (recommended): GPT with both EFI and BIOS-boot partitions. Requires bundled BIOS GRUB assets.
 - **UEFI**: GPT, EFI only.
-- **BIOS**: MBR. Requires bundled BIOS GRUB assets (`setup_grub_assets.py`) — the installer checks this *before* partitioning and refuses BIOS/Hybrid mode without them, and a hybrid install whose legacy boot path failed is reported as a failure, not a warning.
+- **BIOS**: MBR. Requires bundled BIOS GRUB assets (`scripts/setup_grub_assets.py`) — the installer checks this *before* partitioning and refuses BIOS/Hybrid mode without them, and a hybrid install whose legacy boot path failed is reported as a failure, not a warning.
 
 Secure Boot: when the ISO ships a signed shim, it is used. A bundled unsigned GRUB may require Secure Boot to be disabled — if the drive doesn't appear in the boot menu, check that first.
+
+## Building from source
+
+```cmd
+pip install -e ".[build]"      :: or ".[dev]" for test/lint tooling
+python build.py --onefile
+:: Output: dist\LinuxOSInstaller.exe
+```
+
+CI generates the bundled GRUB assets on Linux (`scripts/setup_grub_assets.py`, needs `grub-efi-amd64-bin` + `grub-pc-bin`), passes them to the Windows build job, and **fails the build if they are missing** (`build.py --require-grub-assets`) — a shipped exe always carries a bootloader. BIOS and Hybrid modes require these assets; without them the installer refuses those modes before erasing anything (UEFI mode falls back to each ISO's own GRUB binaries).
+
+See [docs/RELEASE.md](docs/RELEASE.md) for how releases are cut and what the CI publishes.
 
 ## Troubleshooting
 
@@ -93,33 +111,43 @@ Secure Boot: when the ISO ships a signed shim, it is used. A bundled unsigned GR
 - The Windows raw-write paths are isolated behind testable seams and unit-tested with fakes (including on a Windows CI job), but are **not** exercised against real hardware in CI — first real-hardware reports are welcome. A VM boot smoke test (SeaBIOS + UEFI) of a produced image is the top testing TODO.
 - Only squashfs-based live ISOs are supported (see above).
 
+## Roadmap
+
+Ideas parked for future versions:
+
+- **Same-disk dual-boot** — install Linux alongside an existing OS on one disk instead of wiping it (partition shrink + coexisting bootloaders).
+- **Broader ISO layout support** — beyond squashfs live images (per-distro installers).
+- **VM boot smoke tests** in CI (SeaBIOS + UEFI) for produced images.
+
 ## Development
 
 ```bash
-pip install -e ".[dev]"   # or: pip install pytest ruff psutil ttkbootstrap
+pip install -e ".[dev]"   # pytest + ruff; ".[build]" adds PyInstaller
 ruff check .
 python -m pytest -q
 ```
 
-The version lives in exactly one place: `src/__version__` (`src/__init__.py`) — `pyproject.toml`, the build and the GUI all read it from there. See `CONTRIBUTING.md` for the safety rules that apply to destructive code, and `SECURITY.md` for reporting vulnerabilities.
+The version lives in exactly one place: `src/__version__` (`src/__init__.py`) — `pyproject.toml`, the build and the GUI all read it from there. Dependencies are single-sourced in `pyproject.toml` extras (`dev`, `build`). See `CONTRIBUTING.md` for the safety rules that apply to destructive code, and `SECURITY.md` for reporting vulnerabilities.
 
 Project layout:
 
 ```
-main.py                     # entry point (--check / --cli / GUI), exit codes
-build.py                    # single-source PyInstaller build
-setup_grub_assets.py        # generate bundled GRUB binaries (Linux)
+main.py                          # entry point (--check / --cli / GUI), exit codes
+build.py                         # single-source PyInstaller build
+scripts/setup_grub_assets.py     # generate bundled GRUB binaries (Linux)
 src/core/
-  validation.py             # hostname/username/password/timezone rules
-  tools.py                  # 7-Zip / mkfs.ext4 / WSL discovery
-  disk_manager.py           # disk detection (system-disk lockout), diskpart scripts
-  iso_handler.py            # ISO validation & analysis
-  filesystem.py             # staging assembly, config generation, ext4 imaging
-  grub_installer.py         # EFI/BIOS GRUB installation
-  raw_writer.py             # raw partition/disk writes (file + Windows)
-  install_engine.py         # preflight → partition → extract → image → write → GRUB → verify
-src/gui/wizard.py           # 7-step wizard (sidebar layout, queued worker updates)
-tests/                      # pytest suite — logic tested with fakes at every destructive seam
+  validation.py                  # hostname/username/password/timezone rules
+  tools.py                       # 7-Zip / mkfs.ext4 / WSL discovery
+  disk_manager.py                # disk detection (system-disk lockout), diskpart scripts
+  iso_handler.py                 # ISO validation & analysis
+  filesystem.py                  # staging assembly, config generation, ext4 imaging, SHA-512-crypt
+  grub_installer.py              # EFI/BIOS GRUB installation
+  raw_writer.py                  # raw partition/disk writes (file + Windows)
+  install_engine.py              # preflight → partition → extract → image → write → GRUB → verify
+src/gui/wizard.py                # 7-step wizard (sidebar layout, queued worker updates)
+tests/                           # pytest suite — logic tested with fakes at every destructive seam
+docs/                            # release process + archived design docs
+.github/workflows/ci.yml         # CI (lint + tests on Linux & Windows) and release publishing
 ```
 
 ## License

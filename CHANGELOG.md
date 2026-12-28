@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 — 2026-12-27
+
+### Fixes
+
+- Password hashing no longer uses the deprecated `crypt` module (removed
+  in Python 3.13): SHA-512-crypt is now computed in pure Python,
+  byte-for-byte identical to glibc/libxcrypt (verified against the
+  sha512crypt spec vectors and the system `crypt`). The openssl fallback
+  is gone — no external tool is needed.
+
+### Repository
+
+- Tree tidied: the GRUB asset generator moved to
+  `scripts/setup_grub_assets.py`; `requirements.txt` /
+  `requirements-build.txt` removed — dependencies are single-sourced in
+  `pyproject.toml` extras (`dev`, `build`).
+- CI + release combined in `.github/workflows/ci.yml`: every green build
+  of `main` publishes a versioned GitHub Release
+  (`LinuxOSInstaller.exe` + auto-generated source archives, created when
+  the version in `src/__init__.py` is new) and refreshes the rolling
+  `latest` release; pushing a `v*` tag publishes that tag. Version bumped
+  to 2.1.0; see [docs/RELEASE.md](docs/RELEASE.md).
 
 ### Safety / correctness
 

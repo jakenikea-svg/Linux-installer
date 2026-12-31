@@ -20,44 +20,32 @@ jobs:
           set -euo pipefail
           test "$GITHUB_ACTOR" = 'jakenikea-svg'
           test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
-          git clone --depth=10 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
+          git clone --depth=20 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
           cd work
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor '9710a45f9291e8b68ba88d199fcd58176cb3fdb1' HEAD
           test "$(git hash-object src/core/disk_manager.py)" = '05c26aa8823bf8b4bbae95f125663f2c2f2022eb'
           test "$(git hash-object tests/test_disk_manager.py)" = 'aa12645eeedc1689eb2b2ea331fb6927a460e956'
-      - name: Apply only the reviewed patch
+      - name: Apply exact reviewed patch and test
         shell: bash
         run: |
           set -euo pipefail
           cd work
-          python - <<'PY'
-          from pathlib import Path
-          path = Path("src/core/disk_manager.py")
-          text = path.read_text()
-          old = "        serial = (target.serial or \"\").strip().upper()\n        if serial:\n            for device in devices:\n                if (device.serial or \"\").strip().upper() == serial:\n                    return device\n\n        for device in devices:\n"
-          new = "        serial = (target.serial or \"\").strip().upper()\n        if serial:\n            # USB bridges and some devices expose cloned/placeholder serials.\n            # Never pick the first match: with duplicates that could silently\n            # redirect an install to a different disk after re-enumeration.\n            matches = [\n                device for device in devices\n                if (device.serial or \"\").strip().upper() == serial\n            ]\n            return matches[0] if len(matches) == 1 else None\n\n        for device in devices:\n"
-          assert text.count(old) == 1, "source context drifted; refusing to patch"
-          path.write_text(text.replace(old, new, 1))
-          path = Path("tests/test_disk_manager.py")
-          text = path.read_text()
-          tail = "    assert DiskDetector.rematch([make_disk(2)], target2) is None\n"
-          test = '\n\ndef test_rematch_refuses_ambiguous_duplicate_serials():\n    target = make_disk(1)\n    target.serial = "CLONED-SERIAL"\n    first = make_disk(4)\n    first.serial = "cloned-serial"\n    second = make_disk(7)\n    second.serial = "CLONED-SERIAL"\n    second.size_bytes *= 2\n    second.model = "Different disk"\n\n    assert DiskDetector.rematch([first, second], target) is None\n'
-          assert text.count(tail) == 1, "test context drifted; refusing to patch"
-          assert "test_rematch_refuses_ambiguous_duplicate_serials" not in text
-          path.write_text(text.replace(tail, tail + test, 1))
-          PY
+          printf '%s' 'ZGlmZiAtLWdpdCBhL3NyYy9jb3JlL2Rpc2tfbWFuYWdlci5weSBiL3NyYy9jb3JlL2Rpc2tfbWFuYWdlci5weQppbmRleCAwNWMyNmFhLi45MTYyZTgwIDEwMDY0NAotLS0gYS9zcmMvY29yZS9kaXNrX21hbmFnZXIucHkKKysrIGIvc3JjL2NvcmUvZGlza19tYW5hZ2VyLnB5CkBAIC05NSwxMSArOTUsMTggQEAgY2xhc3MgRGlza0RldGVjdG9yOgogICAgICAgICBOb25lIHdoZW4gdGhlIHByZXZpb3VzbHkgc2VsZWN0ZWQgZHJpdmUgaXMgbm8gbG9uZ2VyIHByZXNlbnQuCiAgICAgICAgICIiIgogICAgICAgICBzZXJpYWwgPSAodGFyZ2V0LnNlcmlhbCBvciAiIikuc3RyaXAoKS51cHBlcigpCisgICAgICAgIGlmIHNlcmlhbDoKKyAgICAgICAgICAgICMgVVNCIGJyaWRnZXMgYW5kIHNvbWUgZGV2aWNlcyBleHBvc2UgY2xvbmVkL3BsYWNlaG9sZGVyIHNlcmlhbHMuCisgICAgICAgICAgICAjIE5ldmVyIHBpY2sgdGhlIGZpcnN0IG1hdGNoOiB3aXRoIGR1cGxpY2F0ZXMgdGhhdCBjb3VsZCBzaWxlbnRseQorICAgICAgICAgICAgIyByZWRpcmVjdCBhbiBpbnN0YWxsIHRvIGEgZGlmZmVyZW50IGRpc2sgYWZ0ZXIgcmUtZW51bWVyYXRpb24uCisgICAgICAgICAgICBtYXRjaGVzID0gWworICAgICAgICAgICAgICAgIGRldmljZSBmb3IgZGV2aWNlIGluIGRldmljZXMKKyAgICAgICAgICAgICAgICBpZiAoZGV2aWNlLnNlcmlhbCBvciAiIikuc3RyaXAoKS51cHBlcigpID09IHNlcmlhbAorICAgICAgICAgICAgXQorICAgICAgICAgICAgcmV0dXJuIG1hdGNoZXNbMF0gaWYgbGVuKG1hdGNoZXMpID09IDEgZWxzZSBOb25lCisKICAgICAgICAgZm9yIGRldmljZSBpbiBkZXZpY2VzOgotICAgICAgICAgICAgaWYgc2VyaWFsOgotICAgICAgICAgICAgICAgIGlmIChkZXZpY2Uuc2VyaWFsIG9yICIiKS5zdHJpcCgpLnVwcGVyKCkgPT0gc2VyaWFsOgotICAgICAgICAgICAgICAgICAgICByZXR1cm4gZGV2aWNlCi0gICAgICAgICAgICBlbGlmICgKKyAgICAgICAgICAgIGlmICgKICAgICAgICAgICAgICAgICBkZXZpY2UuaW5kZXggaXMgbm90IE5vbmUKICAgICAgICAgICAgICAgICBhbmQgZGV2aWNlLmluZGV4ID09IHRhcmdldC5pbmRleAogICAgICAgICAgICAgICAgIGFuZCBkZXZpY2UubW9kZWwgPT0gdGFyZ2V0Lm1vZGVsCmRpZmYgLS1naXQgYS90ZXN0cy90ZXN0X2Rpc2tfbWFuYWdlci5weSBiL3Rlc3RzL3Rlc3RfZGlza19tYW5hZ2VyLnB5CmluZGV4IGFhMTI2NDUuLjg4MzU3MGEgMTAwNjQ0Ci0tLSBhL3Rlc3RzL3Rlc3RfZGlza19tYW5hZ2VyLnB5CisrKyBiL3Rlc3RzL3Rlc3RfZGlza19tYW5hZ2VyLnB5CkBAIC0yMDAsMyArMjAwLDE2IEBAIGRlZiB0ZXN0X3JlbWF0Y2hfYnlfc2VyaWFsX2FuZF9ieV9pbmRleF9tb2RlbF9zaXplKCk6CiAgICAgdGFyZ2V0MiA9IG1ha2VfZGlzaygxKQogICAgIGFzc2VydCBEaXNrRGV0ZWN0b3IucmVtYXRjaChbbWFrZV9kaXNrKDIpLCBtYWtlX2Rpc2soMSldLCB0YXJnZXQyKS5pbmRleCA9PSAxCiAgICAgYXNzZXJ0IERpc2tEZXRlY3Rvci5yZW1hdGNoKFttYWtlX2Rpc2soMildLCB0YXJnZXQyKSBpcyBOb25lCisKKworZGVmIHRlc3RfcmVtYXRjaF9yZWZ1c2VzX2FtYmlndW91c19kdXBsaWNhdGVfc2VyaWFscygpOgorICAgIHRhcmdldCA9IG1ha2VfZGlzaygxKQorICAgIHRhcmdldC5zZXJpYWwgPSAiQ0xPTkVELVNFUklBTCIKKyAgICBmaXJzdCA9IG1ha2VfZGlzayg0KQorICAgIGZpcnN0LnNlcmlhbCA9ICJjbG9uZWQtc2VyaWFsIgorICAgIHNlY29uZCA9IG1ha2VfZGlzayg3KQorICAgIHNlY29uZC5zZXJpYWwgPSAiQ0xPTkVELVNFUklBTCIKKyAgICBzZWNvbmQuc2l6ZV9ieXRlcyAqPSAyCisgICAgc2Vjb25kLm1vZGVsID0gIkRpZmZlcmVudCBkaXNrIgorCisgICAgYXNzZXJ0IERpc2tEZXRlY3Rvci5yZW1hdGNoKFtmaXJzdCwgc2Vjb25kXSwgdGFyZ2V0KSBpcyBOb25lCg==' | base64 -d > "$RUNNER_TEMP/disk-safety.patch"
+          git apply --check "$RUNNER_TEMP/disk-safety.patch"
+          git apply "$RUNNER_TEMP/disk-safety.patch"
           sudo apt-get update
           sudo apt-get install --yes xvfb
           python -m pip install -e '.[dev]'
           python -m ruff check .
           xvfb-run -a python -m pytest -q
           git diff --check
-          python - <<'PY'
+          python - <<'PY2'
           import subprocess
           expected = {"src/core/disk_manager.py", "tests/test_disk_manager.py"}
           changed = set(subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines())
           assert changed == expected, f"unexpected changed paths: {changed}"
-          PY
+          PY2
       - name: Remove workflow and push only the fix branch
         shell: bash
         env:
@@ -72,6 +60,6 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add src/core/disk_manager.py tests/test_disk_manager.py
           git commit -m 'fix: refuse ambiguous disk serial rematches'
-          printf '#!/bin/sh\ncase "$1" in *Username*) printf "%%s\\n" x-access-token ;; *Password*) printf "%%s\\n" "$GH_TOKEN" ;; *) exit 1 ;; esac\n' > "$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\ncase "$1" in *Username*) printf "%%s\n" x-access-token ;; *Password*) printf "%%s\n" "$GH_TOKEN" ;; *) exit 1 ;; esac\n' > "$RUNNER_TEMP/askpass.sh"
           chmod 700 "$RUNNER_TEMP/askpass.sh"
           GIT_ASKPASS="$RUNNER_TEMP/askpass.sh" GIT_TERMINAL_PROMPT=0 git push https://github.com/jakenikea-svg/Linux-installer.git HEAD:refs/heads/fix/refuse-ambiguous-disk-rematch

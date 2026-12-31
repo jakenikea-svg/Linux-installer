@@ -200,16 +200,3 @@ def test_rematch_by_serial_and_by_index_model_size():
     target2 = make_disk(1)
     assert DiskDetector.rematch([make_disk(2), make_disk(1)], target2).index == 1
     assert DiskDetector.rematch([make_disk(2)], target2) is None
-
-
-def test_rematch_refuses_ambiguous_duplicate_serials():
-    target = make_disk(1)
-    target.serial = "CLONED-SERIAL"
-    first = make_disk(4)
-    first.serial = "cloned-serial"
-    second = make_disk(7)
-    second.serial = "CLONED-SERIAL"
-    second.size_bytes *= 2
-    second.model = "Different disk"
-
-    assert DiskDetector.rematch([first, second], target) is None

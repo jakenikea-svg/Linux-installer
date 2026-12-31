@@ -95,11 +95,18 @@ class DiskDetector:
         None when the previously selected drive is no longer present.
         """
         serial = (target.serial or "").strip().upper()
+        if serial:
+            # USB bridges and some devices expose cloned/placeholder serials.
+            # Never pick the first match: with duplicates that could silently
+            # redirect an install to a different disk after re-enumeration.
+            matches = [
+                device for device in devices
+                if (device.serial or "").strip().upper() == serial
+            ]
+            return matches[0] if len(matches) == 1 else None
+
         for device in devices:
-            if serial:
-                if (device.serial or "").strip().upper() == serial:
-                    return device
-            elif (
+            if (
                 device.index is not None
                 and device.index == target.index
                 and device.model == target.model

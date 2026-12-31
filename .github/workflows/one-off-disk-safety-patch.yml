@@ -20,9 +20,9 @@ jobs:
           set -euo pipefail
           test "$GITHUB_ACTOR" = 'jakenikea-svg'
           test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
-          git clone --depth=2 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
+          git clone --depth=10 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
           cd work
-          test "$(git rev-parse HEAD^)" = '9710a45f9291e8b68ba88d199fcd58176cb3fdb1'
+          git merge-base --is-ancestor '9710a45f9291e8b68ba88d199fcd58176cb3fdb1' HEAD
           test "$(git hash-object src/core/disk_manager.py)" = '05c26aa8823bf8b4bbae95f125663f2c2f2022eb'
           test "$(git hash-object tests/test_disk_manager.py)" = 'aa12645eeedc1689eb2b2ea331fb6927a460e956'
       - name: Apply only the reviewed patch
@@ -41,7 +41,7 @@ jobs:
           path = Path("tests/test_disk_manager.py")
           text = path.read_text()
           tail = "    assert DiskDetector.rematch([make_disk(2)], target2) is None\n"
-          test = "\n\ndef test_rematch_refuses_ambiguous_duplicate_serials():\n    target = make_disk(1)\n    target.serial = \\\"CLONED-SERIAL\\\"\n    first = make_disk(4)\n    first.serial = \\\"cloned-serial\\\"\n    second = make_disk(7)\n    second.serial = \\\"CLONED-SERIAL\\\"\n    second.size_bytes *= 2\n    second.model = \\\"Different disk\\\"\n\n    assert DiskDetector.rematch([first, second], target) is None\n"
+          test = '\n\ndef test_rematch_refuses_ambiguous_duplicate_serials():\n    target = make_disk(1)\n    target.serial = "CLONED-SERIAL"\n    first = make_disk(4)\n    first.serial = "cloned-serial"\n    second = make_disk(7)\n    second.serial = "CLONED-SERIAL"\n    second.size_bytes *= 2\n    second.model = "Different disk"\n\n    assert DiskDetector.rematch([first, second], target) is None\n'
           assert text.count(tail) == 1, "test context drifted; refusing to patch"
           assert "test_rematch_refuses_ambiguous_duplicate_serials" not in text
           path.write_text(text.replace(tail, tail + test, 1))

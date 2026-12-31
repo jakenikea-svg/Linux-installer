@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Guard and fetch the exact reviewed base
+      - name: Guard and fetch exact reviewed base
         shell: bash
         run: |
           set -euo pipefail
@@ -25,7 +25,7 @@ jobs:
           test "$(git rev-parse HEAD^)" = '9710a45f9291e8b68ba88d199fcd58176cb3fdb1'
           test "$(git hash-object src/core/disk_manager.py)" = '05c26aa8823bf8b4bbae95f125663f2c2f2022eb'
           test "$(git hash-object tests/test_disk_manager.py)" = 'aa12645eeedc1689eb2b2ea331fb6927a460e956'
-      - name: Apply only the reviewed fix and regression test
+      - name: Apply only the reviewed patch
         shell: bash
         run: |
           set -euo pipefail
@@ -34,57 +34,20 @@ jobs:
           from pathlib import Path
           path = Path("src/core/disk_manager.py")
           text = path.read_text()
-          old = '''        serial = (target.serial or "").strip().upper()
-        if serial:
-            for device in devices:
-                if (device.serial or "").strip().upper() == serial:
-                    return device
-
-        for device in devices:
-'''
-          new = '''        serial = (target.serial or "").strip().upper()
-        if serial:
-            # USB bridges and some devices expose cloned/placeholder serials.
-            # Never pick the first match: with duplicates that could silently
-            # redirect an install to a different disk after re-enumeration.
-            matches = [
-                device for device in devices
-                if (device.serial or "").strip().upper() == serial
-            ]
-            return matches[0] if len(matches) == 1 else None
-
-        for device in devices:
-'''
+          old = "        serial = (target.serial or \"\").strip().upper()\n        if serial:\n            for device in devices:\n                if (device.serial or \"\").strip().upper() == serial:\n                    return device\n\n        for device in devices:\n"
+          new = "        serial = (target.serial or \"\").strip().upper()\n        if serial:\n            # USB bridges and some devices expose cloned/placeholder serials.\n            # Never pick the first match: with duplicates that could silently\n            # redirect an install to a different disk after re-enumeration.\n            matches = [\n                device for device in devices\n                if (device.serial or \"\").strip().upper() == serial\n            ]\n            return matches[0] if len(matches) == 1 else None\n\n        for device in devices:\n"
           assert text.count(old) == 1, "source context drifted; refusing to patch"
           path.write_text(text.replace(old, new, 1))
-
           path = Path("tests/test_disk_manager.py")
           text = path.read_text()
-          tail = '''    assert DiskDetector.rematch([make_disk(2)], target2) is None
-'''
-          test = '''
-
-
-def test_rematch_refuses_ambiguous_duplicate_serials():
-    target = make_disk(1)
-    target.serial = "CLONED-SERIAL"
-    first = make_disk(4)
-    first.serial = "cloned-serial"
-    second = make_disk(7)
-    second.serial = "CLONED-SERIAL"
-    second.size_bytes *= 2
-    second.model = "Different disk"
-
-    assert DiskDetector.rematch([first, second], target) is None
-'''
+          tail = "    assert DiskDetector.rematch([make_disk(2)], target2) is None\n"
+          test = "\n\ndef test_rematch_refuses_ambiguous_duplicate_serials():\n    target = make_disk(1)\n    target.serial = \\\"CLONED-SERIAL\\\"\n    first = make_disk(4)\n    first.serial = \\\"cloned-serial\\\"\n    second = make_disk(7)\n    second.serial = \\\"CLONED-SERIAL\\\"\n    second.size_bytes *= 2\n    second.model = \\\"Different disk\\\"\n\n    assert DiskDetector.rematch([first, second], target) is None\n"
           assert text.count(tail) == 1, "test context drifted; refusing to patch"
           assert "test_rematch_refuses_ambiguous_duplicate_serials" not in text
           path.write_text(text.replace(tail, tail + test, 1))
           PY
-          cd ..
           sudo apt-get update
           sudo apt-get install --yes xvfb
-          cd work
           python -m pip install -e '.[dev]'
           python -m ruff check .
           xvfb-run -a python -m pytest -q
@@ -95,7 +58,7 @@ def test_rematch_refuses_ambiguous_duplicate_serials():
           changed = set(subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines())
           assert changed == expected, f"unexpected changed paths: {changed}"
           PY
-      - name: Remove this workflow and push only the fix branch
+      - name: Remove workflow and push only the fix branch
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,13 +72,6 @@ def test_rematch_refuses_ambiguous_duplicate_serials():
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add src/core/disk_manager.py tests/test_disk_manager.py
           git commit -m 'fix: refuse ambiguous disk serial rematches'
-          cat > "$RUNNER_TEMP/askpass.sh" <<'EOF'
-          #!/bin/sh
-          case "$1" in
-            *Username*) printf '%s\n' x-access-token ;;
-            *Password*) printf '%s\n' "$GH_TOKEN" ;;
-            *) exit 1 ;;
-          esac
-          EOF
+          printf '#!/bin/sh\ncase "$1" in *Username*) printf "%%s\\n" x-access-token ;; *Password*) printf "%%s\\n" "$GH_TOKEN" ;; *) exit 1 ;; esac\n' > "$RUNNER_TEMP/askpass.sh"
           chmod 700 "$RUNNER_TEMP/askpass.sh"
           GIT_ASKPASS="$RUNNER_TEMP/askpass.sh" GIT_TERMINAL_PROMPT=0 git push https://github.com/jakenikea-svg/Linux-installer.git HEAD:refs/heads/fix/refuse-ambiguous-disk-rematch

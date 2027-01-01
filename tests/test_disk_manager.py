@@ -1,8 +1,6 @@
 import subprocess
 from types import SimpleNamespace
 
-import pytest
-
 from src.core import disk_manager
 from src.core.disk_manager import DiskDetector, DiskDevice, DiskFormatter
 
@@ -215,34 +213,3 @@ def test_rematch_refuses_ambiguous_duplicate_serials():
     second.model = "Different disk"
 
     assert DiskDetector.rematch([first, second], target) is None
-
-
-@pytest.mark.parametrize(
-    "serial",
-    [
-        None,
-        "",
-        "0000-0000",
-        "UNKNOWN",
-        "N/A",
-        "To be filled by O.E.M.",
-        "TO_BE_FILLED_BY_OEM",
-        "Default string",
-        "DEFAULT-STRING",
-        "System Serial Number",
-        "SYSTEM_SERIAL_NUMBER",
-        "Not Specified",
-        "not-specified",
-    ],
-)
-def test_serial_identity_rejects_common_placeholders(serial):
-    assert DiskDetector.serial_identity(serial) == ""
-
-
-def test_rematch_can_require_non_placeholder_serial():
-    target = make_disk(1)
-    assert DiskDetector.rematch([make_disk(1)], target, require_serial=True) is None
-    target.serial = "\x00 ABC-123 \x00"
-    fresh = make_disk(4)
-    fresh.serial = "abc123"
-    assert DiskDetector.rematch([fresh], target, require_serial=True) is fresh

@@ -165,3 +165,30 @@ def test_configure_logging_is_idempotent():
     assert main.configure_logging() == first_path
     assert len(logging.getLogger().handlers) == count
     assert first_path.name == "installer.log"
+
+
+def test_windows_cli_exits_before_admin_prompt_or_any_install_setup(monkeypatch, capsys):
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(main, "_is_admin", lambda: (_ for _ in ()).throw(AssertionError("admin probe")))
+    monkeypatch.setattr(main, "_make_iso_handler", lambda: (_ for _ in ()).throw(AssertionError("ISO probe")))
+    monkeypatch.setattr(main, "_make_disk_detector", lambda: (_ for _ in ()).throw(AssertionError("disk scan")))
+    monkeypatch.setattr(main, "_make_engine", lambda **kwargs: (_ for _ in ()).throw(AssertionError("engine")))
+
+    assert main.main(["--cli"]) == 1
+    output = capsys.readouterr().out.lower()
+    assert "temporarily disabled" in output
+    assert "no disk was modified" in output
+
+
+def test_windows_check_reports_unavailable_not_ready(monkeypatch, capsys):
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(
+        tools,
+        "tool_status",
+        lambda: (_ for _ in ()).throw(AssertionError("dependency readiness must not be reported")),
+    )
+
+    assert main.main(["--check"]) == 1
+    output = capsys.readouterr().out.lower()
+    assert "windows installation is temporarily unavailable" in output
+    assert "no install can start" in output

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Safety
+
+- Refuse ambiguous duplicate disk serial matches and revalidate the selected
+  target immediately before partitioning.
+
 ## 2.1.0 — 2026-12-27
 
 ### Fixes

@@ -1,0 +1,73 @@
+name: One-off PR11 pre-partition guard
+on:
+  push:
+    branches:
+      - 'fix/refuse-ambiguous-disk-rematch'
+permissions:
+  contents: write
+concurrency:
+  group: one-off-pr11-prepartition-guard
+  cancel-in-progress: false
+jobs:
+  patch:
+    if: github.actor == 'jakenikea-svg' && github.ref == 'refs/heads/fix/refuse-ambiguous-disk-rematch' && github.event.before == 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+    env:
+      PUSH_BEFORE: ${{ github.event.before }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Guard exact reviewed base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = 'jakenikea-svg'
+          test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
+          test "$PUSH_BEFORE" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          git clone --depth=2 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
+          cd work
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          test "$(git hash-object src/core/install_engine.py)" = 'f25c248cccf4e45b627fd3acfd675aef2cc0373d'
+          test "$(git hash-object tests/test_install_engine.py)" = '8d2590edbd37dcdf5d70d53a6627e3743c44803e'
+      - name: Apply exact patch and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          printf '%s' 'RnJvbSBkOThmYzVjZGVjM2NmOTI3YTE5YjM0MTI5MjcyNmRmOTYwN2FiMzQ4IE1vbiBTZXAgMTcgMDA6MDA6MDAgMjAwMQpGcm9tOiBqYWtlbmlrZWEtc3ZnIDwyOTA3OTE2MzAramFrZW5pa2VhLXN2Z0B1c2Vycy5ub3JlcGx5LmdpdGh1Yi5jb20+CkRhdGU6IEZyaSwgMSBKYW4gMjAyNyAwNToyNjoxNyArMDAwMApTdWJqZWN0OiBbUEFUQ0hdIGZpeDogcmV2YWxpZGF0ZSB0YXJnZXQgYmVmb3JlIHBhcnRpdGlvbmluZwoKLS0tCiBzcmMvY29yZS9pbnN0YWxsX2VuZ2luZS5weSAgIHwgMTYgKysrKysrKysrKysrLS0tLQogdGVzdHMvdGVzdF9pbnN0YWxsX2VuZ2luZS5weSB8IDI0ICsrKysrKysrKysrKysrKysrKysrKysrLQogMiBmaWxlcyBjaGFuZ2VkLCAzNSBpbnNlcnRpb25zKCspLCA1IGRlbGV0aW9ucygtKQoKZGlmZiAtLWdpdCBhL3NyYy9jb3JlL2luc3RhbGxfZW5naW5lLnB5IGIvc3JjL2NvcmUvaW5zdGFsbF9lbmdpbmUucHkKaW5kZXggMjg3NDIyNi4uZjI1YzI0OCAxMDA2NDQKLS0tIGEvc3JjL2NvcmUvaW5zdGFsbF9lbmdpbmUucHkKKysrIGIvc3JjL2NvcmUvaW5zdGFsbF9lbmdpbmUucHkKQEAgLTIsMTAgKzIsMTEgQEAKIEluc3RhbGxhdGlvbiBlbmdpbmUg4oCUIG9yY2hlc3RyYXRlcyB0aGUgZnVsbCBpbnN0YWxsLgogCiBQaXBlbGluZSAocHJlZmxpZ2h0IGlzIGVudGlyZWx5IG5vbi1kZXN0cnVjdGl2ZSk6Ci0gIHZhbGlkYXRlL3ByZWZsaWdodCDihpIgcGFydGl0aW9uIOKGkiBpZGVudGlmeSBFU1Avcm9vdCBsZXR0ZXJzIOKGkgotICBhc3NlbWJsZSBzdGFnaW5nIHJvb3RmcyDihpIgZ2VuZXJhdGUgY29uZmlnIChyZWFsIFVVSURzKSDihpIgZ3J1Yi5jZmcgaW50bwotICBzdGFnaW5nIOKGkiBzd2FwZmlsZSDihpIgZXh0NCBpbWFnZSDihpIgcmF3LXdyaXRlIGltYWdlIHRvIHJvb3QgcGFydGl0aW9uIOKGkgotICBHUlVCIChFRkkgZmlsZXMgLyBCSU9TIHNlY3RvcnMpIOKGkiB2ZXJpZnkgKGZhaWx1cmUgPSBmYWlsZWQgaW5zdGFsbCkuCisgIHZhbGlkYXRlL3ByZWZsaWdodCDihpIgYXNzZW1ibGUgYW5kIHNpemUtY2hlY2sgc3RhZ2luZyByb290ZnMg4oaSCisgIHJldmFsaWRhdGUgdGFyZ2V0IOKGkiBwYXJ0aXRpb24g4oaSIGlkZW50aWZ5IEVTUC9yb290IGxldHRlcnMg4oaSCisgIGdlbmVyYXRlIGNvbmZpZyAocmVhbCBVVUlEcykg4oaSIGdydWIuY2ZnIGludG8gc3RhZ2luZyDihpIgc3dhcGZpbGUg4oaSCisgIGV4dDQgaW1hZ2Ug4oaSIHJhdy13cml0ZSBpbWFnZSB0byByb290IHBhcnRpdGlvbiDihpIgR1JVQiAoRUZJIGZpbGVzIC8gQklPUworICBzZWN0b3JzKSDihpIgdmVyaWZ5IChmYWlsdXJlID0gZmFpbGVkIGluc3RhbGwpLgogCiBFdmVyeSBkZXN0cnVjdGl2ZSBzZWFtIChwYXJ0aXRpb25lciwgd3JpdGVyIGZhY3RvcmllcywgbGV0dGVyIGxvb2t1cCkgaXMKIGluamVjdGFibGUsIHdoaWNoIGlzIGhvdyB0aGUgcGlwZWxpbmUgaXMgdW5pdCB0ZXN0ZWQgd2l0aG91dCByZWFsIGRpc2tzLgpAQCAtNDAzLDYgKzQwNCwxMyBAQCBjbGFzcyBJbnN0YWxsRW5naW5lOgogICAgICAgICByZXR1cm4gRGlza0Zvcm1hdHRlci5ydW5fZGlza3BhcnQoc2NyaXB0LCBjYWxsYmFjaz1sb2dfY2IpCiAKICAgICBkZWYgX3BhcnRpdGlvbihzZWxmKSAtPiB0dXBsZVtib29sLCBzdHJdOgorICAgICAgICAjIFJlLWNoZWNrIGFmdGVyIGV4dHJhY3Rpb24gYW5kIHByZWZsaWdodCwgZGlyZWN0bHkgYmVmb3JlIHRoZSBmaXJzdAorICAgICAgICAjIGRlc3RydWN0aXZlIG9wZXJhdGlvbi4gVGhlIGVhcmxpZXIgdmFsaWRhdGlvbiBjYW4gYmVjb21lIHN0YWxlCisgICAgICAgICMgd2hpbGUgYSBsYXJnZSBJU08gaXMgYmVpbmcgYXNzZW1ibGVkLgorICAgICAgICBvaywgbXNnID0gc2VsZi5fcmV2YWxpZGF0ZV90YXJnZXQoKQorICAgICAgICBpZiBub3Qgb2s6CisgICAgICAgICAgICByZXR1cm4gRmFsc2UsIG1zZworCiAgICAgICAgIHNlbGYuX2xvZyhmIlBhcnRpdGlvbmluZyBkaXNrIGluZGV4IHtzZWxmLnRhcmdldF9kaXNrLmluZGV4fS4uLiIpCiAgICAgICAgIHNlbGYuX2xvZygiV0FSTklORzogQWxsIGRhdGEgb24gdGhpcyBkaXNrIHdpbGwgYmUgZXJhc2VkISIpCiAgICAgICAgIG9rLCBvdXRwdXQgPSBzZWxmLl9wYXJ0aXRpb25lcigKZGlmZiAtLWdpdCBhL3Rlc3RzL3Rlc3RfaW5zdGFsbF9lbmdpbmUucHkgYi90ZXN0cy90ZXN0X2luc3RhbGxfZW5naW5lLnB5CmluZGV4IDNkZjlkNzMuLjhkMjU5MGUgMTAwNjQ0Ci0tLSBhL3Rlc3RzL3Rlc3RfaW5zdGFsbF9lbmdpbmUucHkKKysrIGIvdGVzdHMvdGVzdF9pbnN0YWxsX2VuZ2luZS5weQpAQCAtNCw3ICs0LDcgQEAgZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCiBpbXBvcnQgcHl0ZXN0CiAKIGZyb20gc3JjLmNvcmUgaW1wb3J0IGluc3RhbGxfZW5naW5lIGFzIGVuZ2luZV9tb2R1bGUKLWZyb20gc3JjLmNvcmUuZGlza19tYW5hZ2VyIGltcG9ydCBEaXNrRGV2aWNlCitmcm9tIHNyYy5jb3JlLmRpc2tfbWFuYWdlciBpbXBvcnQgRGlza0RldGVjdG9yLCBEaXNrRGV2aWNlCiBmcm9tIHNyYy5jb3JlLmZpbGVzeXN0ZW0gaW1wb3J0IEluc3RhbGxDb25maWcKIGZyb20gc3JjLmNvcmUuaW5zdGFsbF9lbmdpbmUgaW1wb3J0IEluc3RhbGxFbmdpbmUsIEluc3RhbGxQaGFzZQogZnJvbSBzcmMuY29yZS5yYXdfd3JpdGVyIGltcG9ydCBGaWxlUmF3UmVhZGVyLCBGaWxlUmF3V3JpdGVyCkBAIC0zNjMsNiArMzYzLDI4IEBAIGRlZiB0ZXN0X3RhcmdldF9jaGFuZ2VkX3NpbmNlX3NlbGVjdGlvbl9yZWplY3RlZCh0bXBfcGF0aCwgbW9ua2V5cGF0Y2gpOgogICAgIGFzc2VydCAicGFydGl0aW9uIiBub3QgaW4gY2FsbHMKIAogCitkZWYgdGVzdF9kdXBsaWNhdGVfc2VyaWFsX2FwcGVhcmluZ19kdXJpbmdfYXNzZW1ibHlfYmxvY2tzX3BhcnRpdGlvbih0bXBfcGF0aCwgbW9ua2V5cGF0Y2gpOgorICAgIG1vbmtleXBhdGNoLnNldGF0dHIoZW5naW5lX21vZHVsZS50b29scywgImZpbmRfN3oiLCBsYW1iZGE6ICIvdXNyL2Jpbi83eiIpCisgICAgY2FsbHMgPSBbXQorICAgIHRhcmdldCA9IF9kaXNrKHNlcmlhbD0iQ0xPTkVELVNFUklBTCIpCisgICAgZmlyc3QgPSBfZGlzayhpbmRleD00LCBzZXJpYWw9ImNsb25lZC1zZXJpYWwiKQorICAgIHNlY29uZCA9IF9kaXNrKGluZGV4PTcsIHNlcmlhbD0iQ0xPTkVELVNFUklBTCIsIG1vZGVsPSJEaWZmZXJlbnQgZGlzayIpCisgICAgc2Vjb25kLnNpemVfYnl0ZXMgKj0gMgorICAgIHNuYXBzaG90cyA9IFtbdGFyZ2V0XSwgW2ZpcnN0LCBzZWNvbmRdXQorCisgICAgZGVmIHJldmFsaWRhdGUoc2VsZWN0ZWQpOgorICAgICAgICByZXR1cm4gRGlza0RldGVjdG9yLnJlbWF0Y2goc25hcHNob3RzLnBvcCgwKSwgc2VsZWN0ZWQpCisKKyAgICBlbmdpbmUsIF8sIF8sIF8gPSBfbWFrZV9lbmdpbmUoCisgICAgICAgIHRtcF9wYXRoLCBjYWxscywgdGFyZ2V0PXRhcmdldCwgdGFyZ2V0X3JldmFsaWRhdG9yPXJldmFsaWRhdGUsCisgICAgKQorICAgIG9rLCBtc2cgPSBlbmdpbmUucnVuKCkKKworICAgIGFzc2VydCBvayBpcyBGYWxzZQorICAgIGFzc2VydCAicmUtc2VsZWN0IiBpbiBtc2cgb3IgIm5vIGxvbmdlciBwcmVzZW50IiBpbiBtc2cKKyAgICBhc3NlcnQgY2FsbHMgPT0gWyJhc3NlbWJsZSJdCisKKwogZGVmIHRlc3RfaHlicmlkX2dydWJfZmFpbHVyZV9mYWlsc19pbnN0YWxsKHRtcF9wYXRoLCBtb25rZXlwYXRjaCk6CiAgICAgbW9ua2V5cGF0Y2guc2V0YXR0cihlbmdpbmVfbW9kdWxlLnRvb2xzLCAiZmluZF83eiIsIGxhbWJkYTogIi91c3IvYmluLzd6IikKICAgICBjYWxscyA9IFtdCi0tIAoyLjUzLjAKCg==' | base64 -d > "$RUNNER_TEMP/prepartition.patch"
+          test "$(sha256sum "$RUNNER_TEMP/prepartition.patch" | cut -d' ' -f1)" = '26a3c9d644b75c0150980e6643e2758ee5c2ab777cd572c44cb16bd6951f9872'
+          git apply --check "$RUNNER_TEMP/prepartition.patch"
+          git apply "$RUNNER_TEMP/prepartition.patch"
+          sudo apt-get update
+          sudo apt-get install --yes xvfb
+          python -m pip install -e '.[dev]'
+          python -m pytest -q tests/test_install_engine.py::test_duplicate_serial_appearing_during_assembly_blocks_partition
+          python -m ruff check .
+          xvfb-run -a python -m pytest -q
+          git diff --check
+          python - <<'PY2'
+          import subprocess
+          expected = {"src/core/install_engine.py", "tests/test_install_engine.py"}
+          changed = set(subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines())
+          assert changed == expected, f"unexpected changed paths: {changed}"
+          PY2
+      - name: Remove runner and push only reviewed patch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = 'jakenikea-svg'
+          test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
+          test "$PUSH_BEFORE" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          cd work
+          git rm .github/workflows/one-off-pr11-prepartition-guard.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add src/core/install_engine.py tests/test_install_engine.py
+          git diff --cached --check
+          test "$(git diff --cached --name-only | sort | tr '\n' ' ')" = '.github/workflows/one-off-pr11-prepartition-guard.yml src/core/install_engine.py tests/test_install_engine.py '
+          git commit -m 'fix: revalidate target before partitioning'
+          printf '#!/bin/sh\ncase "$1" in *Username*) printf "%%s\n" x-access-token ;; *Password*) printf "%%s\n" "$GH_TOKEN" ;; *) exit 1 ;; esac\n' > "$RUNNER_TEMP/askpass.sh"
+          chmod 700 "$RUNNER_TEMP/askpass.sh"
+          GIT_ASKPASS="$RUNNER_TEMP/askpass.sh" GIT_TERMINAL_PROMPT=0 git push https://github.com/jakenikea-svg/Linux-installer.git HEAD:refs/heads/fix/refuse-ambiguous-disk-rematch

@@ -454,3 +454,28 @@ def test_verify_bios_readback_detects_missing_signature(tmp_path, monkeypatch):
     ok, msg = engine._verify(str(staging), str(esp))
     assert ok is False
     assert "55AA" in msg or "ext4" in msg.lower()
+
+
+def test_windows_stopgap_rejects_injected_target_before_any_work(monkeypatch, tmp_path):
+    calls = []
+    target = _disk(is_system=False, system_detection_unknown=False)
+    engine = InstallEngine(
+        iso_path=str(tmp_path / "does-not-need-to-exist.iso"),
+        target_disk=target,
+        partitioner=lambda *args, **kwargs: calls.append("partitioner"),
+        fs_installer=object(),
+        volume_writer_factory=lambda *args, **kwargs: calls.append("volume-writer"),
+        disk_writer_factory=lambda *args, **kwargs: calls.append("disk-writer"),
+        require_admin=False,
+    )
+    monkeypatch.setattr(engine_module.sys, "platform", "win32")
+    monkeypatch.setattr(engine, "_validate", lambda: calls.append("validate"))
+    monkeypatch.setattr(engine_module.tempfile, "mkdtemp", lambda **kwargs: calls.append("staging"))
+
+    ok, message = engine.run()
+
+    assert ok is False
+    assert "temporarily disabled" in message
+    assert "No disk was modified" in message
+    assert calls == []
+    assert engine._phase is InstallPhase.FAILED

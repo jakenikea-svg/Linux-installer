@@ -46,3 +46,83 @@ def test_wizard_instantiates_and_shows_welcome():
         assert app.iso_info is None  # stale-generation result ignored
     finally:
         app.destroy()
+
+
+def test_wizard_rejects_locked_windows_disk_even_if_tree_selection_is_forced(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.core.disk_manager import DiskDevice
+    from src.gui import wizard as wizard_module
+    from src.gui.wizard import WizardApp
+
+    monkeypatch.setattr(wizard_module.sys, "platform", "win32")
+    disk = DiskDevice(
+        index=1,
+        device_id=r"\\.\PhysicalDrive1",
+        drive_letter="E:",
+        label="",
+        size_bytes=32 * 1024**3,
+        model="USB disk",
+        vendor="",
+        media_type="USB Flash",
+        bus_type="USB",
+        filesystem="",
+        partition_style="GPT",
+        is_removable=True,
+        system_detection_unknown=True,
+    )
+    removed = []
+    labels = []
+    fake_app = SimpleNamespace(
+        disk_tree=SimpleNamespace(selection=lambda: ("0",), selection_remove=removed.append),
+        disks=[disk],
+        selected_disk=disk,
+        disk_label=SimpleNamespace(configure=lambda **kwargs: labels.append(kwargs)),
+    )
+
+    WizardApp._on_disk_select(fake_app)
+
+    assert fake_app.selected_disk is None
+    assert removed == ["0"]
+    assert labels and "temporarily disabled" in labels[0]["text"].lower()
+
+
+def test_windows_gui_explains_stopgap_when_every_disk_is_locked(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.core.disk_manager import DiskDevice
+    from src.gui import wizard as wizard_module
+    from src.gui.wizard import WizardApp
+
+    monkeypatch.setattr(wizard_module.sys, "platform", "win32")
+    disk = DiskDevice(
+        index=1,
+        device_id=r"\\.\PhysicalDrive1",
+        drive_letter="E:",
+        label="",
+        size_bytes=32 * 1024**3,
+        model="USB disk",
+        vendor="",
+        media_type="USB Flash",
+        bus_type="USB",
+        filesystem="",
+        partition_style="GPT",
+        is_removable=True,
+        system_detection_unknown=True,
+    )
+    messages = []
+    fake_app = SimpleNamespace(
+        disk_tree=SimpleNamespace(get_children=lambda: (), insert=lambda *a, **kw: None),
+        disk_label=SimpleNamespace(configure=lambda **kwargs: messages.append(kwargs)),
+        disks=[],
+        selected_disk=None,
+        _disks_seq=1,
+    )
+
+    WizardApp._handle_disks_result(fake_app, (1, [disk], None))
+
+    assert messages
+    assert "temporarily disabled" in messages[-1]["text"].lower()
+    assert "connect a usb" not in messages[-1]["text"].lower()
+    assert fake_app.disks == [disk]
+    assert fake_app.selected_disk is None

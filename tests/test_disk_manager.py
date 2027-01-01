@@ -1,5 +1,6 @@
 import subprocess
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 from src.core import disk_manager
 from src.core.disk_manager import DiskDetector, DiskDevice, DiskFormatter
@@ -200,3 +201,60 @@ def test_rematch_by_serial_and_by_index_model_size():
     target2 = make_disk(1)
     assert DiskDetector.rematch([make_disk(2), make_disk(1)], target2).index == 1
     assert DiskDetector.rematch([make_disk(2)], target2) is None
+
+
+# --- Temporary Windows stopgap: visible, locked devices only ----------------
+def test_detect_all_windows_marks_every_wmi_disk_unknown_and_unselectable(monkeypatch):
+    conn = SimpleNamespace(
+        Win32_DiskDrive=lambda: [
+            SimpleNamespace(
+                Index=index,
+                Model=f"Disk {index}",
+                PNPDeviceID=f"USB\\DISK{index}",
+                MediaType="Removable Media",
+                InterfaceType="USB",
+                Size=64 * 1024**3,
+                Manufacturer="Test",
+                PartitionStyle="GPT",
+                DeviceID=f"\\\\.\\PhysicalDrive{index}",
+                SerialNumber=f"SERIAL{index}",
+            )
+            for index in range(3)
+        ],
+        Win32_DiskPartition=lambda: [],
+        Win32_LogicalDiskToPartition=lambda: [],
+    )
+    wmi_module = ModuleType("wmi")
+    wmi_module.WMI = lambda: conn
+    monkeypatch.setitem(sys.modules, "wmi", wmi_module)
+    monkeypatch.setattr(disk_manager.sys, "platform", "win32")
+
+    devices = DiskDetector().detect_all()
+
+    assert [device.index for device in devices] == [0, 1, 2]
+    assert all(device.system_detection_unknown for device in devices)
+    assert all(not device.is_selectable for device in devices)
+    assert DiskDetector.selectable(devices) == []
+
+
+def test_detect_all_windows_wmi_failure_locks_psutil_fallback(monkeypatch):
+    wmi_module = ModuleType("wmi")
+    wmi_module.WMI = lambda: (_ for _ in ()).throw(RuntimeError("WMI unavailable"))
+    monkeypatch.setitem(sys.modules, "wmi", wmi_module)
+    monkeypatch.setattr(disk_manager.sys, "platform", "win32")
+    monkeypatch.setattr(
+        disk_manager.psutil,
+        "disk_partitions",
+        lambda all=True: [SimpleNamespace(device="E:", mountpoint="E:", fstype="FAT32")],
+    )
+    monkeypatch.setattr(
+        disk_manager.psutil,
+        "disk_usage",
+        lambda mp: SimpleNamespace(total=8 * 1024**3),
+    )
+
+    devices = DiskDetector().detect_all()
+
+    assert devices
+    assert all(device.system_detection_unknown for device in devices)
+    assert DiskDetector.selectable(devices) == []

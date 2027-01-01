@@ -235,8 +235,13 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
                 foreground="green",
             )
         else:
+            message = (
+                "Windows installs are temporarily disabled in this draft; all drives stay locked."
+                if sys.platform == "win32"
+                else "No selectable drives. Connect a USB drive and click Refresh."
+            )
             self.disk_label.configure(
-                text="No selectable drives. Connect a USB drive and click Refresh.",
+                text=message,
                 foreground="#e5534b",
             )
 
@@ -422,8 +427,13 @@ class WizardApp(ttk.Window if _HAS_BOOTSTRAP else tk.Tk):
         if getattr(disk, "system_detection_unknown", False):
             self.disk_tree.selection_remove(sel[0])
             self.selected_disk = None
+            message = (
+                "Windows installs are temporarily disabled in this draft; all drives stay locked."
+                if sys.platform == "win32"
+                else "🔒 Drives are locked: the system disk could not be positively identified."
+            )
             self.disk_label.configure(
-                text="🔒 Drives are locked: the system disk could not be positively identified.",
+                text=message,
                 foreground="#e5534b",
             )
             return

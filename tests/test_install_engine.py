@@ -1,3 +1,4 @@
+import sys
 import uuid as uuid_module
 from pathlib import Path
 
@@ -8,6 +9,11 @@ from src.core.disk_manager import DiskDevice
 from src.core.filesystem import InstallConfig
 from src.core.install_engine import InstallEngine, InstallPhase
 from src.core.raw_writer import FileRawReader, FileRawWriter
+
+legacy_windows_install = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows installation is temporarily disabled by this stopgap",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +170,7 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
     return engine, phases, fs, root_file
 
 
+@legacy_windows_install
 def test_happy_path_order_and_completion(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -177,6 +184,7 @@ def test_happy_path_order_and_completion(tmp_path, monkeypatch):
     assert root_file.read_bytes()[:9] == b"EXT4IMAGE"
 
 
+@legacy_windows_install
 def test_verify_failure_means_install_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -187,6 +195,7 @@ def test_verify_failure_means_install_failure(tmp_path, monkeypatch):
     assert phases[-1] is InstallPhase.FAILED
 
 
+@legacy_windows_install
 def test_system_disk_rejected_before_partitioning(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -197,6 +206,7 @@ def test_system_disk_rejected_before_partitioning(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_unknown_index_disk_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -206,6 +216,7 @@ def test_unknown_index_disk_rejected(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_missing_7z_rejected_before_partitioning(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: None)
     calls = []
@@ -216,6 +227,7 @@ def test_missing_7z_rejected_before_partitioning(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_cancellation_stops_before_extraction(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -228,6 +240,7 @@ def test_cancellation_stops_before_extraction(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_cancellation_during_assembly_never_partitions(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -245,6 +258,7 @@ def test_cancellation_during_assembly_never_partitions(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_invalid_config_rejected_before_partitioning(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -255,6 +269,7 @@ def test_invalid_config_rejected_before_partitioning(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_bios_mode_verification_does_not_require_efi_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -278,6 +293,7 @@ def test_bios_image_size_reserves_boot_partition(tmp_path):
     assert size == expected
 
 
+@legacy_windows_install
 def test_low_temp_space_rejected_before_partitioning(tmp_path, monkeypatch):
     from types import SimpleNamespace as NS
 
@@ -308,6 +324,7 @@ def _fake_iso_info(tmp_path, **kw):
     return ISOInfo(**{**base, **kw})
 
 
+@legacy_windows_install
 def test_unsupported_iso_layout_rejected_before_any_erasure(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -319,6 +336,7 @@ def test_unsupported_iso_layout_rejected_before_any_erasure(tmp_path, monkeypatc
     assert "partition" not in calls and "assemble" not in calls
 
 
+@legacy_windows_install
 def test_non_x86_iso_rejected_before_any_erasure(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -330,6 +348,7 @@ def test_non_x86_iso_rejected_before_any_erasure(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_oversized_rootfs_rejected_before_partitioning(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     monkeypatch.setattr(engine_module, "dir_size", lambda path: 40 * 1024**3)
@@ -341,6 +360,7 @@ def test_oversized_rootfs_rejected_before_partitioning(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_system_detection_unknown_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -351,6 +371,7 @@ def test_system_detection_unknown_rejected(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_target_changed_since_selection_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -363,6 +384,7 @@ def test_target_changed_since_selection_rejected(tmp_path, monkeypatch):
     assert "partition" not in calls
 
 
+@legacy_windows_install
 def test_hybrid_grub_failure_fails_install(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
     calls = []
@@ -454,3 +476,28 @@ def test_verify_bios_readback_detects_missing_signature(tmp_path, monkeypatch):
     ok, msg = engine._verify(str(staging), str(esp))
     assert ok is False
     assert "55AA" in msg or "ext4" in msg.lower()
+
+
+def test_windows_stopgap_rejects_injected_target_before_any_work(monkeypatch, tmp_path):
+    calls = []
+    target = _disk(is_system=False, system_detection_unknown=False)
+    engine = InstallEngine(
+        iso_path=str(tmp_path / "does-not-need-to-exist.iso"),
+        target_disk=target,
+        partitioner=lambda *args, **kwargs: calls.append("partitioner"),
+        fs_installer=object(),
+        volume_writer_factory=lambda *args, **kwargs: calls.append("volume-writer"),
+        disk_writer_factory=lambda *args, **kwargs: calls.append("disk-writer"),
+        require_admin=False,
+    )
+    monkeypatch.setattr(engine_module.sys, "platform", "win32")
+    monkeypatch.setattr(engine, "_validate", lambda: calls.append("validate"))
+    monkeypatch.setattr(engine_module.tempfile, "mkdtemp", lambda **kwargs: calls.append("staging"))
+
+    ok, message = engine.run()
+
+    assert ok is False
+    assert "temporarily disabled" in message
+    assert "No disk was modified" in message
+    assert calls == []
+    assert engine._phase is InstallPhase.FAILED

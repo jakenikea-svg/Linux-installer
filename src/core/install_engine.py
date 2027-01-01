@@ -154,6 +154,15 @@ class InstallEngine:
         staging_dir = None
         image_path = None
         try:
+            # TEMPORARY SAFETY STOPGAP: reject all Windows installs before
+            # validation, staging, partitioning, or any injected writer call.
+            # A target object or a UI selection cannot bypass this platform gate.
+            if sys.platform == "win32":
+                return self._fail(
+                    "Windows installation is temporarily disabled: safe system-disk "
+                    "identification is unresolved. No disk was modified.",
+                    0.0,
+                )
             self._update(InstallPhase.INITIALIZING, 0.0, "Validating inputs and checking tools...")
             ok, msg = self._validate()
             if not ok:

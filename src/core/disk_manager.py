@@ -78,8 +78,11 @@ class DiskDetector:
         if sys.platform == "win32":
             try:
                 return self._detect_windows()
-            except Exception:  # noqa: BLE001 - fallback is safe (unknown indices are never selectable)
-                return self._detect_psutil()
+            except Exception:  # noqa: BLE001 - any fallback is explicitly locked as unknown
+                devices = self._detect_psutil()
+                for device in devices:
+                    device.system_detection_unknown = True
+                return devices
         return self._detect_psutil()
 
     @staticmethod
@@ -223,7 +226,11 @@ class DiskDetector:
                 serial=(disk.SerialNumber or "").strip(),
             ))
 
-        self._mark_system_disks(devices, self._system_disk_index(c))
+        # TEMPORARY SAFETY STOPGAP: WMI hardware binding has known unresolved
+        # fail-open cases. Keep the inventory visible for explanation, but do
+        # not advertise any Windows disk as a selectable install target.
+        for device in devices:
+            device.system_detection_unknown = True
         return devices
 
     def _classify_media(self, disk) -> str:

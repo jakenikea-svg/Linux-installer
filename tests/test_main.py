@@ -1,6 +1,15 @@
+import sys
+
+import pytest
+
 import main
 from src.core import tools
 from src.core.disk_manager import DiskDevice
+
+legacy_windows_install = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows installation is temporarily disabled by this stopgap",
+)
 
 
 def _iso(tmp_path):
@@ -53,16 +62,19 @@ FULL_ARGS = ["--cli", "--boot-mode", "uefi", "--hostname", "box1", "--username",
              "--timezone", "UTC", "--password-env", "INSTALLER_PW", "--assume-yes"]
 
 
+@legacy_windows_install
 def test_check_exit_code_ok(monkeypatch):
     monkeypatch.setattr(tools, "tool_status", lambda: {"7z": "/usr/bin/7z", "mkfs.ext4": "/sbin/mkfs.ext4", "wsl": None, "grub-mkimage": None})
     assert main.main(["--check"]) == 0
 
 
+@legacy_windows_install
 def test_check_exit_code_missing_tools(monkeypatch):
     monkeypatch.setattr(tools, "tool_status", lambda: {"7z": None, "mkfs.ext4": None, "wsl": None, "grub-mkimage": None})
     assert main.main(["--check"]) == 1
 
 
+@legacy_windows_install
 def test_cli_noninteractive_happy(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1"] + FULL_ARGS[1:])
@@ -75,6 +87,7 @@ def test_cli_noninteractive_happy(tmp_path, monkeypatch):
     assert kwargs["install_config"].hostname == "box1"
 
 
+@legacy_windows_install
 def test_cli_refuses_system_disk(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "0"] + FULL_ARGS[1:])
@@ -82,6 +95,7 @@ def test_cli_refuses_system_disk(tmp_path, monkeypatch):
     assert FakeEngine.created == []
 
 
+@legacy_windows_install
 def test_cli_reprompts_on_bad_disk_input(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     answers = iter(["abc", "1", "yes"])
@@ -92,6 +106,7 @@ def test_cli_reprompts_on_bad_disk_input(tmp_path, monkeypatch):
     assert FakeEngine.created and FakeEngine.created[0]["target_disk"].index == 1
 
 
+@legacy_windows_install
 def test_cli_dry_run_creates_no_engine(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1", "--dry-run"] + FULL_ARGS[1:])
@@ -99,6 +114,7 @@ def test_cli_dry_run_creates_no_engine(tmp_path, monkeypatch):
     assert FakeEngine.created == []
 
 
+@legacy_windows_install
 def test_cli_missing_password_env(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     monkeypatch.delenv("INSTALLER_PW", raising=False)
@@ -109,6 +125,7 @@ def test_cli_missing_password_env(tmp_path, monkeypatch):
     assert FakeEngine.created == []
 
 
+@legacy_windows_install
 def test_cli_validates_flag_hostname_even_on_dry_run(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
     rc = main.main(["--cli", "--iso", _iso(tmp_path), "--disk", "1", "--dry-run",
@@ -122,6 +139,7 @@ def test_cli_flags_without_cli_flag_are_refused_not_gui():
     assert main.main(["--iso", "x.iso", "--disk", "1"]) == 2
 
 
+@legacy_windows_install
 def test_cli_eof_is_exit_2_not_traceback(tmp_path, monkeypatch):
     _patch_cli(monkeypatch, tmp_path)
 
@@ -138,6 +156,7 @@ def test_cli_eof_is_exit_2_not_traceback(tmp_path, monkeypatch):
     assert FakeEngine.created == []
 
 
+@legacy_windows_install
 def test_cli_refuses_system_unknown_disk(tmp_path, monkeypatch):
     _patch_cli(
         monkeypatch, tmp_path,
@@ -148,6 +167,7 @@ def test_cli_refuses_system_unknown_disk(tmp_path, monkeypatch):
     assert FakeEngine.created == []
 
 
+@legacy_windows_install
 def test_check_passes_with_mkfs_probed_inside_wsl(monkeypatch):
     monkeypatch.setattr(tools, "tool_status", lambda: {
         "7z": "/usr/bin/7z", "mkfs.ext4": None, "wsl": "wsl.exe", "grub-mkimage": None,
@@ -165,3 +185,30 @@ def test_configure_logging_is_idempotent():
     assert main.configure_logging() == first_path
     assert len(logging.getLogger().handlers) == count
     assert first_path.name == "installer.log"
+
+
+def test_windows_cli_exits_before_admin_prompt_or_any_install_setup(monkeypatch, capsys):
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(main, "_is_admin", lambda: (_ for _ in ()).throw(AssertionError("admin probe")))
+    monkeypatch.setattr(main, "_make_iso_handler", lambda: (_ for _ in ()).throw(AssertionError("ISO probe")))
+    monkeypatch.setattr(main, "_make_disk_detector", lambda: (_ for _ in ()).throw(AssertionError("disk scan")))
+    monkeypatch.setattr(main, "_make_engine", lambda **kwargs: (_ for _ in ()).throw(AssertionError("engine")))
+
+    assert main.main(["--cli"]) == 1
+    output = capsys.readouterr().out.lower()
+    assert "temporarily disabled" in output
+    assert "no disk was modified" in output
+
+
+def test_windows_check_reports_unavailable_not_ready(monkeypatch, capsys):
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(
+        tools,
+        "tool_status",
+        lambda: (_ for _ in ()).throw(AssertionError("dependency readiness must not be reported")),
+    )
+
+    assert main.main(["--check"]) == 1
+    output = capsys.readouterr().out.lower()
+    assert "windows installation is temporarily unavailable" in output
+    assert "no install can start" in output

@@ -107,12 +107,12 @@ def configure_logging() -> Path:
 # -- dependency check -----------------------------------------------------------
 
 def check_deps() -> bool:
-    """Print dependency status; True only when everything required exists.
+    """Print dependency status; True only when an install can start."""
+    if sys.platform == "win32":
+        print("Windows installation is temporarily unavailable in this draft.")
+        print("Safe Windows system/boot/EFI disk identification is unresolved; no install can start.")
+        return False
 
-    On Windows this also probes for mkfs.ext4 *inside* WSL (finding
-    wsl.exe proves nothing), diskpart, WMI and admin rights — a green
-    --check must mean an install can actually start.
-    """
     status = tools.tool_status()
     ok = True
     labels = {
@@ -213,6 +213,11 @@ def run_cli(args) -> int:
     print("=" * 55)
     print("  Linux OS Installer - CLI Mode")
     print("=" * 55)
+
+    if sys.platform == "win32":
+        print("\nERROR: Windows installation is temporarily disabled in this draft.")
+        print("Safe system/boot/EFI disk identification is unresolved; no disk was modified.")
+        return 1
 
     if not _is_admin():
         print("\nERROR: Administrator/root privileges are required.")

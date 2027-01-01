@@ -150,7 +150,9 @@ _FSCTL_UNLOCK_VOLUME = 0x0009001C
 
 
 def _kernel32():
-    kernel32 = ctypes.windll.kernel32
+    # use_last_error=True gives ctypes a private, call-safe copy of Win32's
+    # thread-local last-error value for get_last_error().
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.restype = ctypes.c_void_p
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p,
@@ -194,13 +196,18 @@ def _create_file(path: str, access: int = _GENERIC_WRITE):
         path, access, _FILE_SHARE_READ_WRITE, None, _OPEN_EXISTING, 0, None,
     )
     if not handle or handle == ctypes.c_void_p(-1).value:
-        raise OSError(f"CreateFile failed for {path} (run as administrator?)")
+        raise OSError(
+            f"CreateFile failed for {path}: {_last_error()} (run as administrator?)"
+        )
     return handle
 
 
 def _ioctl(handle, code: int) -> None:
     kernel32 = _kernel32()
-    ok = kernel32.DeviceIoControl(handle, code, None, 0, None, 0, None, None)
+    bytes_returned = ctypes.c_ulong(0)
+    ok = kernel32.DeviceIoControl(
+        handle, code, None, 0, None, 0, ctypes.byref(bytes_returned), None,
+    )
     if not ok:
         raise OSError(f"DeviceIoControl 0x{code:08X} failed: {_last_error()}")
 
@@ -248,32 +255,69 @@ def _flush_handle(handle):
 
 
 def _close_handle(handle):
-    if handle:
-        _kernel32().CloseHandle(handle)
+    if handle and not _kernel32().CloseHandle(handle):
+        # Read the ctypes-captured value before doing any other Win32 call.
+        raise OSError(f"CloseHandle failed: {_last_error()}")
+
+
+def _preserve_cleanup_error(primary, cleanup, action: str):
+    """Keep the primary failure and retain cleanup details on Python 3.10+."""
+    if primary is None:
+        return cleanup
+    errors = getattr(primary, "cleanup_errors", ())
+    primary.cleanup_errors = (*errors, (action, cleanup))
+    add_note = getattr(primary, "add_note", None)
+    if add_note is not None:
+        add_note(f"Cleanup also failed during {action}: {cleanup}")
+    return primary
+
+
+def _run_handle_cleanup(actions):
+    """Try every cleanup action, raising the first error without masking it."""
+    primary = None
+    for action_name, action in actions:
+        try:
+            action()
+        except BaseException as exc:  # always attempt CloseHandle  # noqa: BLE001
+            primary = _preserve_cleanup_error(primary, exc, action_name)
+    if primary is not None:
+        raise primary.with_traceback(primary.__traceback__)
 
 
 class _WindowsWriterBase:
     def _close_with_flush(self):
         if self._handle:
             handle, self._handle = self._handle, None
-            try:
-                _flush_handle(handle)
-            finally:
-                _close_handle(handle)
+            _run_handle_cleanup((
+                ("FlushFileBuffers", lambda: _flush_handle(handle)),
+                ("CloseHandle", lambda: _close_handle(handle)),
+            ))
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self.close()
+        except BaseException as close_error:  # noqa: BLE001
+            if exc is None:
+                raise
+            _preserve_cleanup_error(exc, close_error, "context-manager close")
+        return False
 
 
 class _WindowsReaderBase:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self.close()
+        except BaseException as close_error:  # noqa: BLE001
+            if exc is None:
+                raise
+            _preserve_cleanup_error(exc, close_error, "context-manager close")
+        return False
 
 
 class WindowsVolumeWriter(_WindowsWriterBase):
@@ -291,9 +335,15 @@ class WindowsVolumeWriter(_WindowsWriterBase):
         try:
             _ioctl(self._handle, _FSCTL_LOCK_VOLUME)
             self._locked = True
-        except OSError:
-            # Some media refuse locking; writes still work, just less safely.
-            self._locked = False
+        except BaseException as lock_error:  # noqa: BLE001
+            # Never raw-write through a volume that Windows refused to lock.
+            # Preserve that failure if closing the opened handle also fails.
+            handle, self._handle = self._handle, None
+            try:
+                _close_handle(handle)
+            except BaseException as close_error:  # noqa: BLE001
+                _preserve_cleanup_error(lock_error, close_error, "CloseHandle")
+            raise
         self._pos = 0
 
     def write_at(self, offset, data, progress=None):
@@ -305,16 +355,14 @@ class WindowsVolumeWriter(_WindowsWriterBase):
     def close(self):
         if self._handle:
             handle, self._handle = self._handle, None
+            actions = [("FlushFileBuffers", lambda: _flush_handle(handle))]
+            if self._locked:
+                actions.append(("FSCTL_UNLOCK_VOLUME", lambda: _ioctl(handle, _FSCTL_UNLOCK_VOLUME)))
+            actions.append(("CloseHandle", lambda: _close_handle(handle)))
             try:
-                _flush_handle(handle)
+                _run_handle_cleanup(actions)
             finally:
-                if self._locked:
-                    try:
-                        _ioctl(handle, _FSCTL_UNLOCK_VOLUME)
-                    except OSError:
-                        pass
-                    self._locked = False
-                _close_handle(handle)
+                self._locked = False
 
 
 class WindowsDiskWriter(_WindowsWriterBase):
@@ -349,8 +397,8 @@ class WindowsVolumeReader(_WindowsReaderBase):
 
     def close(self):
         if self._handle:
-            _close_handle(self._handle)
-            self._handle = None
+            handle, self._handle = self._handle, None
+            _close_handle(handle)
 
 
 class WindowsDiskReader(_WindowsReaderBase):
@@ -365,5 +413,5 @@ class WindowsDiskReader(_WindowsReaderBase):
 
     def close(self):
         if self._handle:
-            _close_handle(self._handle)
-            self._handle = None
+            handle, self._handle = self._handle, None
+            _close_handle(handle)

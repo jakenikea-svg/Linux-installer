@@ -2,12 +2,13 @@
 
 The installer erases the selected target disk. Back up important data before any installation. The automated tests use simulated disk operations and do not establish that physical disk writes are safe.
 
-This branch rejects multiple simultaneous matches for a selected serial and rechecks the target immediately before partitioning. These checks reduce risk but do not make disk selection atomic with partitioning or subsequent writes.
+This prototype rejects multiple simultaneous matches for a reported serial and, on Windows, refuses targets without a usable serial instead of falling back to disk index + model + size. It rejects several common serial placeholders, canonicalizing punctuation and spacing, but this denylist is not complete and a reported serial is not proof of device authenticity. After partitioning it requires the matched disk index to remain the index passed to the partitioner, then checks that the EFI/root drive-letter mapping still belongs to the matched disk. Windows raw volume writes now abort if the volume cannot be locked; this can require closing programs that hold the volume open or retrying after a reboot. These checks reduce risk but do not make selection and writing atomic.
 
 Known limitations requiring further work:
 
-- A disk may be disconnected or re-enumerated after the final check and before the destructive partition command selects its disk number.
-- A single replacement device with the same serial, or a device matching the no-serial index, model and size fallback, may be mistaken for the selected disk.
-- Later writes use device indices or volume letters and are not bound to a verified identity throughout the entire operation.
+- A disk can be disconnected/re-enumerated between the final pre-partition check and DiskPart acting on its mutable disk number. A post-partition index mismatch is detected, but the partition/erase may already have affected the wrong disk.
+- A single replacement device with a cloned, spoofed, or otherwise identical reported serial can still be mistaken for the selected device. The placeholder list is intentionally not claimed to be exhaustive.
+- Drive-letter mapping checks and later physical-disk writes have check/use races. The code does not prove that the eventual raw writer handle is bound to the exact disk/partition whose serial and mapping were checked; opening a volume by letter and a disk by index does not establish that binding.
+- Locking a volume reduces concurrent filesystem interference after the handle is opened, but does not itself authenticate which physical device that handle refers to or close the race before opening it.
 
 Until these limits are resolved and tested, avoid using the installer on a system with data you cannot afford to lose. Changes on this branch are not in the main branch until merged.

@@ -33,6 +33,7 @@ def _disk(**kw):
         index=1, device_id="\\\\.\\PhysicalDrive1", drive_letter="E:", label="",
         size_bytes=32 * 1024**3, model="Stick", vendor="", media_type="USB Flash",
         bus_type="USB", filesystem="", partition_style="MBR", is_removable=True,
+        serial="TEST-DISK-001",
     )
     base154 = {**base, **kw}
     return DiskDevice(**base154)
@@ -142,6 +143,10 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
     engine_kwargs.setdefault(
         "disk_reader_factory", lambda idx: FileRawReader(str(root_file))
     )
+    engine_kwargs.setdefault("letter_finder", lambda idx: [str(esp), str(root_file)])
+    engine_kwargs.setdefault(
+        "volume_writer_factory", lambda letter: FileRawWriter(str(root_file), mode="r+b")
+    )
     engine = InstallEngine(
         iso_path=_iso(tmp_path),
         target_disk=target or _disk(),
@@ -151,9 +156,7 @@ def _make_engine(tmp_path, calls, *, target=None, grub=None, holder=None, boot_m
         partitioner=partitioner,
         fs_installer=fs,
         grub_factory=lambda: grub,
-        volume_writer_factory=lambda letter: FileRawWriter(str(root_file), mode="r+b"),
         disk_writer_factory=lambda idx: FileRawWriter(str(root_file), mode="r+b"),
-        letter_finder=lambda idx: [str(esp), str(root_file)],
         partition_offset_finder=lambda idx, n: 1024 * 1024,
         volume_serial_reader=lambda letter: 0x12345678,
         require_admin=False,
@@ -383,6 +386,111 @@ def test_duplicate_serial_appearing_during_assembly_blocks_partition(tmp_path, m
     assert ok is False
     assert "re-select" in msg or "no longer present" in msg
     assert calls == ["assemble"]
+
+
+def test_partition_index_drift_aborts_before_partition_letter_lookup(tmp_path):
+    calls = []
+    letter_lookups = []
+    target = _disk(index=1)
+    replacement = _disk(index=2, serial=target.serial)
+    snapshots = [target, replacement]
+
+    def revalidate(selected):
+        return snapshots.pop(0)
+
+    engine, _, _, _ = _make_engine(
+        tmp_path,
+        calls,
+        target=target,
+        target_revalidator=revalidate,
+        letter_finder=lambda index: letter_lookups.append(index) or ["X:", "Y:"],
+    )
+
+    ok, msg = engine._partition()
+
+    assert ok is False
+    assert "different disk index" in msg
+    assert calls == ["partition"]
+    assert letter_lookups == []
+
+
+def test_duplicate_serial_after_partition_blocks_followup_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    target = _disk(serial="CLONED-SERIAL")
+    first = _disk(index=4, serial="cloned-serial")
+    second = _disk(index=7, serial="CLONED-SERIAL", model="Different disk")
+    snapshots = [[target], [target], [first, second]]
+
+    def revalidate(selected):
+        return DiskDetector.rematch(snapshots.pop(0), selected)
+
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target=target, target_revalidator=revalidate,
+    )
+    ok, msg = engine.run()
+
+    assert ok is False
+    assert "re-select" in msg or "no longer present" in msg
+    assert calls == ["assemble", "partition"]
+
+
+def test_windows_target_without_stable_serial_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.sys, "platform", "win32")
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    target = _disk(serial="00000000")
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target=target,
+        target_revalidator=lambda selected: calls.append("revalidated") or selected,
+    )
+
+    ok, msg = engine.run()
+
+    assert ok is False
+    assert "serial" in msg.lower()
+    assert "revalidated" not in calls
+    assert "partition" not in calls
+
+
+def test_windows_revalidator_rejects_serial_substitution(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.sys, "platform", "win32")
+    calls = []
+    target = _disk(serial="SERIAL-ONE")
+    replacement = _disk(serial="SERIAL-TWO")
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target=target,
+        target_revalidator=lambda selected: replacement,
+    )
+
+    ok, msg = engine._revalidate_target()
+
+    assert ok is False
+    assert "serial" in msg.lower()
+
+
+def test_windows_root_write_aborts_if_partition_letters_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.sys, "platform", "win32")
+    calls = []
+    target = _disk(serial="SERIAL-ONE")
+    image = tmp_path / "image.img"
+    image.write_bytes(b"mock image")
+    opened = []
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target=target,
+        letter_finder=lambda index: ["X:", "Y:"],
+        volume_writer_factory=lambda letter: opened.append(letter) or FileRawWriter(
+            str(image), mode="r+b",
+        ),
+    )
+    engine._efi_letter = "E:"
+    engine._root_letter = "F:"
+
+    ok, msg = engine._write_image(str(image))
+
+    assert ok is False
+    assert "mapping changed" in msg.lower()
+    assert opened == []
 
 
 def test_hybrid_grub_failure_fails_install(tmp_path, monkeypatch):

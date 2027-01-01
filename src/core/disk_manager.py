@@ -87,21 +87,45 @@ class DiskDetector:
         return [d for d in devices if d.is_selectable]
 
     @staticmethod
-    def rematch(devices: list[DiskDevice], target: DiskDevice) -> DiskDevice | None:
+    def serial_identity(serial: str | None) -> str:
+        """Return a canonical usable serial, or empty for common placeholders.
+
+        WMI/USB bridges vary punctuation and spacing for placeholder strings,
+        so compare an alphanumeric-only form. This is a documented denylist,
+        not a complete way to prove that any reported serial is genuine.
+        """
+        value = str(serial or "").replace(chr(0), "").strip().upper()
+        canonical = "".join(char for char in value if char.isalnum())
+        placeholders = {
+            "", "UNKNOWN", "NA", "NONE", "NULL", "DEFAULT", "DEFAULTSTRING",
+            "NOTAVAILABLE", "NOTSPECIFIED", "UNSPECIFIED", "SYSTEMSERIAL",
+            "SYSTEMSERIALNUMBER", "TOBEFILLEDBYOEM", "TOBEFILLED", "OEM",
+        }
+        if canonical in placeholders or set(canonical) <= {"0"}:
+            return ""
+        return canonical
+
+    @staticmethod
+    def rematch(
+        devices: list[DiskDevice], target: DiskDevice, *, require_serial: bool = False,
+    ) -> DiskDevice | None:
         """Find the currently-present device corresponding to ``target``.
 
         Matches by serial when known (disk indices can be reassigned when
-        drives are swapped), otherwise by index + model + size. Returns
-        None when the previously selected drive is no longer present.
+        drives are swapped), otherwise by index + model + size unless a caller
+        explicitly requires a stable serial. Returns None when the previously
+        selected drive cannot be uniquely re-identified.
         """
-        serial = (target.serial or "").strip().upper()
+        serial = DiskDetector.serial_identity(target.serial)
+        if require_serial and not serial:
+            return None
         if serial:
             # USB bridges and some devices expose cloned/placeholder serials.
             # Never pick the first match: with duplicates that could silently
             # redirect an install to a different disk after re-enumeration.
             matches = [
                 device for device in devices
-                if (device.serial or "").strip().upper() == serial
+                if DiskDetector.serial_identity(device.serial) == serial
             ]
             return matches[0] if len(matches) == 1 else None
 

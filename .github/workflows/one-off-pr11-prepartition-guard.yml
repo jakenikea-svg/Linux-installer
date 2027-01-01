@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   patch:
-    if: github.actor == 'jakenikea-svg' && github.ref == 'refs/heads/fix/refuse-ambiguous-disk-rematch' && github.event.before == 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+    if: github.actor == 'jakenikea-svg' && github.ref == 'refs/heads/fix/refuse-ambiguous-disk-rematch'
     env:
       PUSH_BEFORE: ${{ github.event.before }}
     runs-on: ubuntu-latest
@@ -22,11 +22,11 @@ jobs:
           set -euo pipefail
           test "$GITHUB_ACTOR" = 'jakenikea-svg'
           test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
-          test "$PUSH_BEFORE" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          test "$PUSH_BEFORE" = 'fa366d53134e4adbebb399ac0202245e2f500735'
           git clone --depth=2 --single-branch --branch fix/refuse-ambiguous-disk-rematch https://github.com/jakenikea-svg/Linux-installer.git work
           cd work
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          test "$(git rev-parse HEAD^)" = 'fa366d53134e4adbebb399ac0202245e2f500735'
           test "$(git hash-object src/core/install_engine.py)" = 'f25c248cccf4e45b627fd3acfd675aef2cc0373d'
           test "$(git hash-object tests/test_install_engine.py)" = '8d2590edbd37dcdf5d70d53a6627e3743c44803e'
       - name: Apply exact patch and test
@@ -52,6 +52,7 @@ jobs:
           assert changed == expected, f"unexpected changed paths: {changed}"
           PY2
       - name: Remove runner and push only reviewed patch
+        if: success()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,7 +60,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_ACTOR" = 'jakenikea-svg'
           test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
-          test "$PUSH_BEFORE" = 'd8aa1a554ee30c2fb2e34bbf1ae91c80984ed8c6'
+          test "$PUSH_BEFORE" = 'fa366d53134e4adbebb399ac0202245e2f500735'
           cd work
           git rm .github/workflows/one-off-pr11-prepartition-guard.yml
           git config user.name 'github-actions[bot]'
@@ -71,3 +72,19 @@ jobs:
           printf '#!/bin/sh\ncase "$1" in *Username*) printf "%%s\n" x-access-token ;; *Password*) printf "%%s\n" "$GH_TOKEN" ;; *) exit 1 ;; esac\n' > "$RUNNER_TEMP/askpass.sh"
           chmod 700 "$RUNNER_TEMP/askpass.sh"
           GIT_ASKPASS="$RUNNER_TEMP/askpass.sh" GIT_TERMINAL_PROMPT=0 git push https://github.com/jakenikea-svg/Linux-installer.git HEAD:refs/heads/fix/refuse-ambiguous-disk-rematch
+      - name: Clean up temporary runner after failure
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = 'refs/heads/fix/refuse-ambiguous-disk-rematch'
+          path='.github/workflows/one-off-pr11-prepartition-guard.yml'
+          if file_sha=$(gh api "repos/jakenikea-svg/Linux-installer/contents/$path?ref=fix/refuse-ambiguous-disk-rematch" --jq .sha 2>/dev/null); then
+            encoded=$(gh api "repos/jakenikea-svg/Linux-installer/contents/$path?ref=fix/refuse-ambiguous-disk-rematch" --jq .content)
+            printf '%s' "$encoded" | base64 -d | grep -Fxq 'name: One-off PR11 pre-partition guard'
+            gh api --method DELETE "repos/jakenikea-svg/Linux-installer/contents/$path" -f message='ci: remove failed one-off PR11 runner' -f sha="$file_sha" -f branch=fix/refuse-ambiguous-disk-rematch
+          else
+            echo 'Temporary workflow already absent.'
+          fi

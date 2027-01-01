@@ -1,6 +1,6 @@
 # Linux OS Installer
 
-[![CI + Release](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml/badge.svg)](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml)
+[![CI](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml/badge.svg)](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/jakenikea-svg/Linux-installer)](https://github.com/jakenikea-svg/Linux-installer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -10,12 +10,11 @@
 
 ## Download
 
-Prebuilt Windows binaries and source archives are published as GitHub Releases:
+The [latest release](https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest) currently provides an unsigned `LinuxOSInstaller.exe` built by a feature-branch CI run. It is **not** refreshed on every green build of `main`.
 
-- **[Latest versioned release](https://github.com/jakenikea-svg/Linux-installer/releases/latest)** — `LinuxOSInstaller.exe` plus the auto-generated **Source code (zip / tar.gz)** archives.
-- **[Rolling `latest` release](https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest)** — refreshed on every green build of `main`.
+The current [CI workflow](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml) runs lint and tests on Linux and Windows; it does not publish releases. See [docs/RELEASE.md](docs/RELEASE.md) for the current build and release status.
 
-Every shipped exe is built by CI with bundled GRUB assets (`--require-grub-assets`), passes lint + the full test suite on Linux **and** Windows first, and is smoke-tested (`--version` must exit 0) before publishing. The build is unsigned, so Windows SmartScreen may warn — choose *More info → Run anyway*.
+The available build is unsigned, so Windows SmartScreen may warn — choose *More info → Run anyway*.
 
 ## Features
 
@@ -85,15 +84,23 @@ Secure Boot: when the ISO ships a signed shim, it is used. A bundled unsigned GR
 
 ## Building from source
 
-```cmd
-pip install -e ".[build]"      :: or ".[dev]" for test/lint tooling
-python build.py --onefile
-:: Output: dist\LinuxOSInstaller.exe
+Generate the GRUB assets on Linux first:
+
+```bash
+sudo apt install grub-efi-amd64-bin grub-pc-bin
+python scripts/setup_grub_assets.py
 ```
 
-CI generates the bundled GRUB assets on Linux (`scripts/setup_grub_assets.py`, needs `grub-efi-amd64-bin` + `grub-pc-bin`), passes them to the Windows build job, and **fails the build if they are missing** (`build.py --require-grub-assets`) — a shipped exe always carries a bootloader. BIOS and Hybrid modes require these assets; without them the installer refuses those modes before erasing anything (UEFI mode falls back to each ISO's own GRUB binaries).
+Then, on Windows with the generated `assets/` directory present:
 
-See [docs/RELEASE.md](docs/RELEASE.md) for how releases are cut and what the CI publishes.
+```cmd
+pip install -e ".[build]"
+python build.py --onefile --require-grub-assets
+```
+
+Output: `dist\LinuxOSInstaller.exe`. BIOS and Hybrid modes require the bundled GRUB assets; without them the installer refuses those modes before erasing anything (UEFI mode falls back to each ISO's own GRUB binaries).
+
+The current CI workflow does not generate assets, build an exe, or publish releases. See [docs/RELEASE.md](docs/RELEASE.md) for the current release process and the existing `latest` artifact.
 
 ## Troubleshooting
 
@@ -147,7 +154,7 @@ src/core/
 src/gui/wizard.py                # 7-step wizard (sidebar layout, queued worker updates)
 tests/                           # pytest suite — logic tested with fakes at every destructive seam
 docs/                            # release process + archived design docs
-.github/workflows/ci.yml         # CI (lint + tests on Linux & Windows) and release publishing
+.github/workflows/ci.yml         # CI lint and tests on Linux & Windows
 ```
 
 ## License

@@ -1,6 +1,12 @@
 # Release process
 
-Versioning and publishing are automated by [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+## Current behavior
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is a test-only workflow. It runs Ruff and the full pytest suite on Linux (under Xvfb) and the full pytest suite on Windows with destructive operations mocked. It has `permissions: contents: read` and no release or binary-build job.
+
+Pushes to `main`, pull requests, and manual dispatches do not publish GitHub Releases. Pushing a `v*` tag does not publish a release with the current workflow.
+
+The existing [`latest` release](https://github.com/jakenikea-svg/Linux-installer/releases/tag/latest) contains `LinuxOSInstaller.exe` built by a feature-branch CI run from commit `c185935da75dccd9d7c3ec063cc518a86eb09d74` on `arena/36a744fa-linux-installer`. It is a historical artifact, not a rolling build refreshed by current `main` CI.
 
 ## Where the version lives
 
@@ -12,27 +18,34 @@ __version__ = "2.1.0"
 
 `pyproject.toml` (`version = { attr = "src.__version__" }`), `build.py` and the GUI all read it from there. Bump it in exactly one place. Changes are documented in [`CHANGELOG.md`](../CHANGELOG.md) — keep an entry per version.
 
-## What CI publishes
+## Building a Windows binary
 
-The `release` job runs only on **pushes to `main`** (after lint + tests on Linux, tests on Windows, and GRUB-asset generation all pass) and on **`v*` tag pushes**. It:
+1. On Linux, install the GRUB packages and generate the bundled assets:
 
-1. Builds `LinuxOSInstaller.exe` on a Windows runner with bundled GRUB assets (`build.py --onefile --require-grub-assets`) and smoke-tests it (`--version` must exit 0).
-2. Creates a **versioned release** named `v<version>` (e.g. `v2.1.0`) when that version doesn't have a release yet, or refreshes its exe asset when it does. Every release automatically carries GitHub's **Source code (zip)** and **Source code (tar.gz)** archives, so sources ship alongside the exe.
-3. Deletes and recreates the rolling **`latest`** release (tag included) so it always points at the newest green build of `main`.
+   ```bash
+   sudo apt install grub-efi-amd64-bin grub-pc-bin
+   python scripts/setup_grub_assets.py
+   ```
 
-Pull requests and feature-branch pushes skip the release job entirely.
+   Make the generated `assets/` directory available on the Windows build host.
 
-## Cutting a release
+2. On Windows, build the single-file executable:
 
-1. Merge the version bump + `CHANGELOG.md` entry to `main` (a PR or a direct push both work).
-2. Watch the [CI + Release](https://github.com/jakenikea-svg/Linux-installer/actions/workflows/ci.yml) run go green.
-3. Confirm at [Releases](https://github.com/jakenikea-svg/Linux-installer/releases): the new `v<version>` release and the refreshed `latest` both list `LinuxOSInstaller.exe` plus the source archives.
+   ```cmd
+   pip install -e ".[build]"
+   python build.py --onefile --require-grub-assets
+   ```
 
-Releasing a specific commit later is also possible without touching `main`: push a tag `v<version>` — the workflow builds and publishes that exact commit.
+   The output is `dist\LinuxOSInstaller.exe`.
 
-## Verifying a release locally (optional)
+3. Smoke-test the executable:
 
-```bash
-sha256sum LinuxOSInstaller.exe        # compare with the hash printed in the CI log
-./LinuxOSInstaller.exe --version      # must print the released version
-```
+   ```cmd
+   dist\LinuxOSInstaller.exe --version
+   ```
+
+   The printed version must match `src/__init__.py`. BIOS and Hybrid modes require the bundled GRUB assets; UEFI mode can fall back to each ISO's own GRUB binaries.
+
+## Publishing a release
+
+The current `main` workflow cannot upload release assets. Publish a binary with separate release automation or a manual GitHub Release, and record the source commit and verification in the release notes. Do not describe pushes to `main` or `v*` tags as automatically releasing binaries unless a release workflow is added.

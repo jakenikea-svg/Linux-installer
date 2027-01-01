@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Documentation
+
+- Corrected stale release instructions. The current `main` workflow is test-only
+  and does not publish releases; older release-automation descriptions do not
+  describe the current `main` branch.
+
 ## 2.1.0 — 2026-12-27
 
 ### Fixes
@@ -16,12 +24,9 @@
   `scripts/setup_grub_assets.py`; `requirements.txt` /
   `requirements-build.txt` removed — dependencies are single-sourced in
   `pyproject.toml` extras (`dev`, `build`).
-- CI + release combined in `.github/workflows/ci.yml`: every green build
-  of `main` publishes a versioned GitHub Release
-  (`LinuxOSInstaller.exe` + auto-generated source archives, created when
-  the version in `src/__init__.py` is new) and refreshes the rolling
-  `latest` release; pushing a `v*` tag publishes that tag. Version bumped
-  to 2.1.0; see [docs/RELEASE.md](docs/RELEASE.md).
+- The rolling `latest` Windows binary was produced by a feature-branch CI run.
+  The current `main` workflow is test-only and does not publish releases; see
+  [docs/RELEASE.md](docs/RELEASE.md).
 
 ### Safety / correctness
 
@@ -69,6 +74,5 @@
 - CLI flags without `--cli` are refused with exit 2 instead of silently
   launching the GUI; EOF on prompts exits 2 instead of a traceback.
 - Version single-sourced in `src/__init__.py`; Ruff `BLE` enabled.
-- CI: Windows test job, GRUB-assets job feeding the Windows build
-  (`--require-grub-assets` gate), exe `--version` smoke test, loud
-  failure if `xvfb-run` is unavailable; Dependabot enabled.
+- CI: Linux lint and the full pytest suite under Xvfb, plus Windows pytest
+  with destructive operations mocked; Dependabot enabled.

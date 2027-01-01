@@ -152,21 +152,48 @@ def test_mark_system_disks_unknown_locks_all_fail_closed():
     assert DiskDetector.selectable(disks) == []
 
 
-def test_system_disk_index_finds_gpt_system_partition():
+def test_system_disk_indices_include_split_boot_and_windows_disks():
     parts = [
-        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #0"),
-        SimpleNamespace(BootPartition=False, Type="GPT: System", DiskIndex=2, DeviceID="Disk #2, Partition #0"),
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: System", PartitionType="",
+            DiskIndex=0, DeviceID="Disk #0, Partition #0",
+        ),
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: Basic Data", PartitionType="",
+            DiskIndex=1, DeviceID="Disk #1, Partition #2",
+        ),
+    ]
+    links = [
+        SimpleNamespace(
+            Antecedent='Win32_DiskPartition.DeviceID="Disk #1, Partition #2"',
+            Dependent='Win32_LogicalDisk.DeviceID="C:"',
+        ),
     ]
     conn = SimpleNamespace(
         Win32_DiskPartition=lambda: parts,
-        Win32_LogicalDiskToPartition=lambda: [],
+        Win32_LogicalDiskToPartition=lambda: links,
     )
-    assert DiskDetector._system_disk_index(conn, system_drive="C:") == 2
+
+    protected = DiskDetector._system_disk_indices(conn, system_drive="C:")
+    assert protected == {0, 1}
+    disks = [make_disk(0), make_disk(1), make_disk(2)]
+    DiskDetector._mark_system_disks(disks, protected, unknown_is_locked=True)
+    assert disks[0].is_system and disks[1].is_system
+    assert DiskDetector.selectable(disks) == [disks[2]]
+    # A scalar helper must not pretend a split layout has only one system disk.
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") is None
 
 
-def test_system_disk_index_finds_disk_via_system_drive():
+def test_system_disk_indices_find_single_disk_from_system_drive_and_esp():
     parts = [
-        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=3, DeviceID="Disk #3, Partition #2"),
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: System", PartitionType="",
+            DiskIndex=3, DeviceID="Disk #3, Partition #0",
+        ),
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: Basic Data", PartitionType="",
+            DiskIndex=3, DeviceID="Disk #3, Partition #2",
+        ),
     ]
     links = [
         SimpleNamespace(
@@ -178,18 +205,77 @@ def test_system_disk_index_finds_disk_via_system_drive():
         Win32_DiskPartition=lambda: parts,
         Win32_LogicalDiskToPartition=lambda: links,
     )
+    assert DiskDetector._system_disk_indices(conn, system_drive="C:") == {3}
     assert DiskDetector._system_disk_index(conn, system_drive="C:") == 3
 
 
-def test_system_disk_index_none_when_nothing_identifies_it():
+def test_system_disk_indices_missing_from_enumeration_locks_every_candidate():
+    disks = [make_disk(2), make_disk(3)]
+    DiskDetector._mark_system_disks(disks, {0, 1}, unknown_is_locked=True)
+    assert all(device.system_detection_unknown for device in disks)
+    assert DiskDetector.selectable(disks) == []
+
+
+def test_system_disk_detection_requires_both_boot_and_os_volume_evidence():
     parts = [
-        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #0"),
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: System", PartitionType="",
+            DiskIndex=0, DeviceID="Disk #0, Partition #0",
+        ),
     ]
     conn = SimpleNamespace(
         Win32_DiskPartition=lambda: parts,
         Win32_LogicalDiskToPartition=lambda: [],
     )
-    assert DiskDetector._system_disk_index(conn, system_drive="C:") is None
+    assert DiskDetector._system_disk_indices(conn, system_drive="C:") is None
+
+
+def test_windows_detector_locks_all_candidates_if_system_disk_is_unknown(monkeypatch):
+    import sys
+
+    parts = [
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: System", PartitionType="",
+            DiskIndex=0, DeviceID="Disk #0, Partition #0",
+        ),
+    ]
+
+    def drive(index):
+        return SimpleNamespace(
+            Index=index, Model=f"Disk {index}", PNPDeviceID="USB\\VID_1234",
+            InterfaceType="USB", MediaType="Removable", Size=str(32 * 1024**3),
+            PartitionStyle="GPT", SerialNumber=f"SERIAL{index}",
+            DeviceID=f"\\\\.\\PhysicalDrive{index}", Manufacturer="Test",
+        )
+
+    conn = SimpleNamespace(
+        Win32_DiskDrive=lambda: [drive(0), drive(1)],
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: [],
+        Win32_LogicalDisk=lambda **kwargs: [],
+    )
+    monkeypatch.setitem(sys.modules, "wmi", SimpleNamespace(WMI=lambda: conn))
+    detector = DiskDetector()
+    monkeypatch.setattr(detector, "_classify_media", lambda _disk: "USB Flash")
+
+    devices = detector._detect_windows()
+    assert len(devices) == 2
+    assert all(device.system_detection_unknown for device in devices)
+    assert DiskDetector.selectable(devices) == []
+
+
+def test_system_disk_detection_none_when_nothing_identifies_it():
+    parts = [
+        SimpleNamespace(
+            BootPartition=False, Type="GPT: Basic Data", PartitionType="",
+            DiskIndex=0, DeviceID="Disk #0, Partition #0",
+        ),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: [],
+    )
+    assert DiskDetector._system_disk_indices(conn, system_drive="C:") is None
 
 
 def test_rematch_by_serial_and_by_index_model_size():

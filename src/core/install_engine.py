@@ -2,10 +2,11 @@
 Installation engine — orchestrates the full install.
 
 Pipeline (preflight is entirely non-destructive):
-  validate/preflight → partition → identify ESP/root letters →
-  assemble staging rootfs → generate config (real UUIDs) → grub.cfg into
-  staging → swapfile → ext4 image → raw-write image to root partition →
-  GRUB (EFI files / BIOS sectors) → verify (failure = failed install).
+  validate/preflight → assemble and size-check staging rootfs →
+  revalidate target → partition → identify ESP/root letters →
+  generate config (real UUIDs) → grub.cfg into staging → swapfile →
+  ext4 image → raw-write image to root partition → GRUB (EFI files / BIOS
+  sectors) → verify (failure = failed install).
 
 Every destructive seam (partitioner, writer factories, letter lookup) is
 injectable, which is how the pipeline is unit tested without real disks.
@@ -403,6 +404,13 @@ class InstallEngine:
         return DiskFormatter.run_diskpart(script, callback=log_cb)
 
     def _partition(self) -> tuple[bool, str]:
+        # Re-check after extraction and preflight, directly before the first
+        # destructive operation. The earlier validation can become stale
+        # while a large ISO is being assembled.
+        ok, msg = self._revalidate_target()
+        if not ok:
+            return False, msg
+
         self._log(f"Partitioning disk index {self.target_disk.index}...")
         self._log("WARNING: All data on this disk will be erased!")
         ok, output = self._partitioner(

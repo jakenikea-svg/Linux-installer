@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.core import install_engine as engine_module
-from src.core.disk_manager import DiskDevice
+from src.core.disk_manager import DiskDetector, DiskDevice
 from src.core.filesystem import InstallConfig
 from src.core.install_engine import InstallEngine, InstallPhase
 from src.core.raw_writer import FileRawReader, FileRawWriter
@@ -361,6 +361,28 @@ def test_target_changed_since_selection_rejected(tmp_path, monkeypatch):
     assert ok is False
     assert "re-select" in msg or "no longer present" in msg
     assert "partition" not in calls
+
+
+def test_duplicate_serial_appearing_during_assembly_blocks_partition(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_module.tools, "find_7z", lambda: "/usr/bin/7z")
+    calls = []
+    target = _disk(serial="CLONED-SERIAL")
+    first = _disk(index=4, serial="cloned-serial")
+    second = _disk(index=7, serial="CLONED-SERIAL", model="Different disk")
+    second.size_bytes *= 2
+    snapshots = [[target], [first, second]]
+
+    def revalidate(selected):
+        return DiskDetector.rematch(snapshots.pop(0), selected)
+
+    engine, _, _, _ = _make_engine(
+        tmp_path, calls, target=target, target_revalidator=revalidate,
+    )
+    ok, msg = engine.run()
+
+    assert ok is False
+    assert "re-select" in msg or "no longer present" in msg
+    assert calls == ["assemble"]
 
 
 def test_hybrid_grub_failure_fails_install(tmp_path, monkeypatch):

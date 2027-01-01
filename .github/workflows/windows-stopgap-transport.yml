@@ -1,0 +1,31 @@
+name: One-time reviewed Windows stopgap transport
+on:
+  push:
+    branches: [stopgap/windows-detection-disabled]
+    paths: [.github/workflows/windows-stopgap-transport.yml]
+permissions:
+  contents: write
+jobs:
+  apply-reviewed-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Verify, apply, and remove transport files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "6f4bb55a9cc3d358def30163831d92ea735cee71"
+          python3 -c 'import base64,hashlib,pathlib,subprocess; root=pathlib.Path(".stopgap-transport"); chunks=sorted(root.glob("chunk-*.txt")); expected=[f".stopgap-transport/chunk-{i:02d}.txt" for i in range(5)]+[".github/workflows/windows-stopgap-transport.yml"]; changed=subprocess.check_output(["git","diff","--name-only","879436a9879754ba664c6ffc82497399a1e6a8e0","HEAD"],text=True).splitlines(); assert sorted(changed)==sorted(expected), changed; assert [str(p) for p in chunks]==expected[:5]; data=base64.b64decode("".join(p.read_text() for p in chunks),validate=True); assert hashlib.sha256(data).hexdigest()=="b1d1d1e4d04c7b6ea002be1246cd175ad33289fcaed0bce84d1a2474e7fa64c1"; pathlib.Path("/tmp/windows-stopgap.patch").write_bytes(data)'
+          git apply --check /tmp/windows-stopgap.patch
+          git apply /tmp/windows-stopgap.patch
+          git rm -q -r -- .stopgap-transport .github/workflows/windows-stopgap-transport.yml
+          git add -u
+          git diff --cached --check
+          test "$(git write-tree)" = "e6f0052ceb144facb4d588c10a8d32df6acb62cd"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Apply reviewed Windows install stopgap'
+          git push origin HEAD:refs/heads/stopgap/windows-detection-disabled

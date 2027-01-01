@@ -6,7 +6,9 @@
 
 **Installs Linux from an ISO directly onto a drive** — USB stick, external HDD/SSD, SD card. It extracts the OS, builds a real ext4 filesystem, writes it to the target's root partition, and installs GRUB — like a proper OS installer, not a bootable-USB maker.
 
-> ⚠️ **This tool erases the target disk completely.** Your system disk is detected and locked out of the target list, but double-check the drive you select. Back up anything you care about first.
+> ⛔ **TEMPORARY WINDOWS STOPGAP — Windows installs are disabled in this draft.** Known Windows disk-identification failure cases remain unresolved, so Windows disks are shown locked and the install engine rejects every Windows install before validation, staging, partitioning, or writing—even if a target is injected or misclassified. This is not a hardware-binding fix. The stopgap covers the supported GUI/CLI installation flow, including the engine entrypoint used by those flows; it does not claim to block every callable low-level raw-disk API. Previously published releases are unchanged. Do not remove the stopgap until reliable system-volume, boot-disk, and EFI-disk binding is independently designed and reviewed. This stopgap does not alter non-Windows behavior.
+
+> ⚠️ When an install path is supported, **the tool erases the target disk completely.** Double-check the drive you select and back up anything you care about first.
 
 ## Download
 
@@ -20,7 +22,7 @@ Every shipped exe is built by CI with bundled GRUB assets (`--require-grub-asset
 ## Features
 
 - Real **ext4 root filesystem** built from the ISO's squashfs rootfs and raw-written to the target — symlinks and POSIX permissions preserved (no NTFS root, no mangled metadata)
-- **Fail-closed safety**: system disk locked out everywhere (GPT system partition + `%SystemDrive%` detection); if the system disk cannot be positively identified, *all* drives lock; unknown disk indexes refused; the selected drive is re-matched by serial right before partitioning
+- **Temporary Windows safety stopgap (this draft)**: Windows disks are all locked and Windows installs are rejected before staging or destructive operations because reliable system/boot/EFI disk identification is unresolved; this does not claim to solve hardware binding. Non-Windows checks remain unchanged.
 - **Preflight before destructive work**: admin rights, 7-Zip (version-checked), `mkfs.ext4` (native or probed inside WSL2), temp space, ISO architecture/layout — and the rootfs is extracted and size-checked *before* the target is erased
 - **Honest verification**: the installed drive is read back (ext4 superblock + UUID, MBR signature and `core.img` bytes, ESP contents, kernel/fstab in the image) — verification failure means the install reports failure
 - **No plaintext secrets in the image**: first-boot stores only a SHA-512-crypt hash of your password (pure-Python hashing, no `crypt` module); machine-id reset, pre-generated SSH host keys removed
@@ -51,9 +53,9 @@ ISOs without a squashfs rootfs (e.g. Fedora's netinstall-style images) now fail 
 
 ## Requirements
 
-- **Windows 10/11** (the packaged .exe targets Windows; partitioning uses diskpart), run elevated — the built .exe requests admin via its UAC manifest
+- The packaged **Windows 10/11** installation path is temporarily disabled in this draft. The Windows/elevated, diskpart, and WSL2 requirements formerly listed here apply only to a future reviewed version that re-enables Windows installs.
 - **7-Zip** — https://7-zip.org
-- **`mkfs.ext4`** — on Windows via **WSL2**: install WSL2 (`wsl --install`), then inside it `sudo apt install e2fsprogs squashfs-tools` (`squashfs-tools` lets the installer extract the rootfs with WSL `unsquashfs`, preserving symlinks/permissions that host 7-Zip-on-NTFS would mangle). On Linux, install `e2fsprogs` directly
+- **`mkfs.ext4`** — the formerly documented WSL2 setup is future-only. On Linux, source mode is for development/testing; real partitioning remains Windows/diskpart-specific and is not a supported native Linux install path.
 - A target drive of **8 GB or more recommended** (the extracted system is much larger than the ISO; the installer hard-refuses disks under 2 GB or smaller than the ISO + 2 GB, and checks the extracted size against the planned root partition before erasing)
 - Python 3.10+ only if you run/build from source
 
@@ -61,9 +63,11 @@ ISOs without a squashfs rootfs (e.g. Fedora's netinstall-style images) now fail 
 
 ### GUI
 
-Run the .exe (it requests elevation), then follow the wizard: ISO → target drive (system disk locked) → boot mode + hostname/username/password/timezone → confirm → install. The log can be saved from the install screen for bug reports.
+The packaged .exe and GUI install flow are intended for Windows, but **Windows installation is unavailable in this draft**: the wizard clearly reports that all drives are locked. Previously documented Windows installation steps apply only to a future reviewed version. Previously published releases are unchanged.
 
 ### CLI
+
+The commands below describe the intended Windows CLI interface for a future reviewed version; **in this draft on native Windows, `--check` exits 1 and `--cli` exits 1 immediately with an unavailable message, before prompting, scanning disks, or doing installation work.** On non-Windows, `--check` continues to check dependencies; the real partition/write path is Windows-specific and not a supported Linux install route.
 
 ```cmd
 python main.py --check
@@ -73,7 +77,7 @@ python main.py --cli --iso ubuntu-24.04.iso --disk 1 --boot-mode hybrid ^
 python main.py --cli --dry-run --iso ubuntu-24.04.iso --disk 1 --password-env INSTALLER_PW
 ```
 
-Exit codes: `0` success · `1` install/dependency failure · `2` usage/validation error (including CLI flags passed without `--cli`, and EOF on an interactive prompt). `--disk` refers to the Windows disk index printed by the CLI; the system disk is refused, and if the system disk cannot be positively identified **all** drives are locked fail-closed. Prefer `--password-env` over `--password` (shell history).
+Exit codes: `0` success · `1` install/dependency failure (including Windows installs unavailable in this draft) · `2` usage/validation error (including CLI flags passed without `--cli`, and EOF on an interactive prompt). The future `--disk` interface refers to a Windows disk index. Prefer `--password-env` over `--password` (shell history).
 
 ## Boot modes & Secure Boot
 

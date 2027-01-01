@@ -6,6 +6,8 @@
 
 - Refuse ambiguous duplicate disk serial matches and revalidate the selected
   target immediately before partitioning.
+- Require usable canonical serials on Windows, revalidate partition and
+  drive-letter mappings, and lock volumes before raw writes.
 
 ## 2.1.0 — 2026-12-27
 

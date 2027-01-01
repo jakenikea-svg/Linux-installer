@@ -267,7 +267,14 @@ class InstallEngine:
         positively matched (serial first) or the install refuses.
         Skipped off-Windows unless a revalidator was injected.
         """
-        if self._target_revalidator is None and sys.platform != "win32":
+        strict_serial = sys.platform == "win32"
+        original_serial = DiskDetector.serial_identity(self.target_disk.serial)
+        if strict_serial and not original_serial:
+            return False, (
+                "Refusing to install: this Windows target has no usable stable "
+                "device serial. Choose a disk that reports a serial number."
+            )
+        if self._target_revalidator is None and not strict_serial:
             return True, ""
         if self._target_revalidator is not None:
             fresh = self._target_revalidator(self.target_disk)
@@ -276,12 +283,19 @@ class InstallEngine:
                 devices = DiskDetector().detect_all()
             except Exception as exc:  # noqa: BLE001 - refuse rather than guess
                 return False, f"Could not re-check drives before installing: {exc}"
-            fresh = DiskDetector.rematch(devices, self.target_disk)
+            fresh = DiskDetector.rematch(
+                devices, self.target_disk, require_serial=strict_serial,
+            )
         if fresh is None:
             return False, (
                 "Refusing to install: the selected drive "
                 f"({self.target_disk.display_name}) is no longer present or "
                 "has changed. Re-select the target drive."
+            )
+        if strict_serial and DiskDetector.serial_identity(fresh.serial) != original_serial:
+            return False, (
+                "Refusing to install: the target's stable device serial could "
+                "not be confirmed. Re-select the target drive."
             )
         self.target_disk = fresh
         if fresh.is_system or getattr(fresh, "system_detection_unknown", False):
@@ -291,6 +305,32 @@ class InstallEngine:
             )
         if fresh.index is None:
             return False, "Refusing to install: re-checked target has no known disk index."
+        return True, ""
+
+    def _revalidate_partition_map(self) -> tuple[bool, str]:
+        """On Windows, bind saved letters back to the currently matched disk.
+
+        This is a best-effort check, not an atomic guarantee: Windows still
+        opens the eventual writer by volume letter after this lookup.
+        """
+        if sys.platform != "win32":
+            return True, ""
+        ok, msg = self._revalidate_target()
+        if not ok:
+            return False, msg
+        try:
+            letters = self._letter_finder(self.target_disk.index)
+        except Exception as exc:  # noqa: BLE001 - fail closed before writing
+            return False, f"Could not re-check target partitions before writing: {exc}"
+        if (
+            not letters or len(letters) < 2
+            or letters[0] != self._efi_letter
+            or letters[-1] != self._root_letter
+        ):
+            return False, (
+                "Refusing to write: the target's EFI/root drive-letter mapping "
+                "changed after partitioning. Reconnect and re-select the target."
+            )
         return True, ""
 
     def _validate(self) -> tuple[bool, str]:
@@ -411,7 +451,8 @@ class InstallEngine:
         if not ok:
             return False, msg
 
-        self._log(f"Partitioning disk index {self.target_disk.index}...")
+        partition_index = self.target_disk.index
+        self._log(f"Partitioning disk index {partition_index}...")
         self._log("WARNING: All data on this disk will be erased!")
         ok, output = self._partitioner(
             self.target_disk, self.boot_mode, self.install_config, self._log,
@@ -420,8 +461,20 @@ class InstallEngine:
             # Tail, not head: diskpart's banner is first, its error is last.
             return False, f"Partitioning failed: {output[-500:]}"
 
+        # Diskpart selects by a mutable disk number. Confirm the selected
+        # serial still resolves uniquely before trusting any returned letters.
+        ok, msg = self._revalidate_target()
+        if not ok:
+            return False, f"Partitioned, but target identity changed: {msg}"
+        if self.target_disk.index != partition_index:
+            return False, (
+                "Partitioned, but the target was re-enumerated to a different "
+                f"disk index ({partition_index} to {self.target_disk.index}). "
+                "Aborting before selecting partition letters."
+            )
+
         try:
-            letters = self._letter_finder(self.target_disk.index)
+            letters = self._letter_finder(partition_index)
         except Exception as exc:  # noqa: BLE001
             return False, f"Partitioned, but partition letters could not be read: {exc}"
         if not letters or len(letters) < 2:
@@ -467,6 +520,9 @@ class InstallEngine:
         return max(0, (usable // (1024 * 1024)) * 1024 * 1024)
 
     def _write_image(self, image_path: str) -> tuple[bool, str]:
+        ok, msg = self._revalidate_partition_map()
+        if not ok:
+            return False, msg
         total = os.path.getsize(image_path)
         try:
             writer = self._volume_writer_factory(self._root_letter)
@@ -489,6 +545,9 @@ class InstallEngine:
         return True, "Image written."
 
     def _install_grub(self, staging_dir: str, efi_mount: str) -> tuple[bool, str]:
+        ok, msg = self._revalidate_partition_map()
+        if not ok:
+            return False, msg
         grub = self._grub_factory()
         disk_writer = None
         result: tuple[bool, str]

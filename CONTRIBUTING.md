@@ -50,6 +50,9 @@ invariants (they are covered by tests — keep them covered):
 
 ## Releases
 
-CI generates GRUB assets on Linux, passes them to the Windows build job,
-and `build.py --require-grub-assets` fails the build without them. Do
-not weaken that gate.
+The current CI workflow runs tests only; it does not generate GRUB assets, build
+an exe, or publish releases. When preparing a release build, generate assets on
+Linux with `python scripts/setup_grub_assets.py` and build on Windows with
+`python build.py --onefile --require-grub-assets`. Keep the asset gate: BIOS and
+Hybrid modes require bundled assets. See `docs/RELEASE.md` for the current
+release process.

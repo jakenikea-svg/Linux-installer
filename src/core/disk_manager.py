@@ -129,34 +129,19 @@ class DiskDetector:
     def _system_disk_index(wmi_conn, system_drive: str | None = None) -> int | None:
         """Disk index hosting the running Windows, if identifiable.
 
-        ``BootPartition`` alone is not enough: it is the MBR "active"
-        concept and is unreliable/absent on GPT. We therefore also accept
-        (a) a GPT EFI-system partition (Type ``GPT: System`` or the
-        `PARTITION_SYSTEM_GUID`), and (b) the partition that hosts the
-        ``SystemDrive`` volume (``Win32_LogicalDiskToPartition``).
+        The disk hosting the ``SystemDrive`` volume (e.g. ``C:``) is the
+        authoritative source: it is the disk Windows actually runs from.
+        ``BootPartition`` and EFI-system-partition flags are only fallbacks,
+        because boot files and the Windows volume can live on different disks.
         Returns None only when nothing could be positively identified.
         """
         partitions = []
-        esp_index: int | None = None
         try:
             partitions = list(wmi_conn.Win32_DiskPartition())
-            for partition in partitions:
-                boot_flag = partition.BootPartition in (True, "True", "true", 1)
-                ptype = str(getattr(partition, "Type", "") or "")
-                pguid = str(getattr(partition, "PartitionType", "") or "").upper()
-                is_esp = (
-                    "GPT: SYSTEM" in ptype.upper()
-                    or "C12A7328-F81F-11DC-BA4B-00A0C93EC93B" in pguid
-                )
-                if is_esp and esp_index is None:
-                    esp_index = int(partition.DiskIndex)
-                if boot_flag:
-                    return int(partition.DiskIndex)
         except Exception:  # noqa: BLE001 - fall through to other signals / unknown
-            partitions = partitions or []
-        if esp_index is not None:
-            return esp_index
-        # Association via the system drive letter (e.g. "C:").
+            partitions = []
+
+        # Primary signal: the disk hosting the Windows system volume.
         try:
             drive = (system_drive or os.environ.get("SystemDrive") or "C:").upper()
             if not drive.endswith(":"):
@@ -175,8 +160,28 @@ class DiskDetector:
                 ant = re.search(r'DeviceID="([^"]+)"', str(getattr(logical, "Antecedent", "") or ""))
                 if ant and ant.group(1) in index_by_id:
                     return index_by_id[ant.group(1)]
-        except Exception:  # noqa: BLE001 - unknown stays unknown (fail closed upstream)
-            return None
+        except Exception:  # noqa: BLE001 - fall through to boot/EFI flags
+            pass
+
+        # Fallback signals: boot partition or EFI system partition.
+        esp_index: int | None = None
+        for partition in partitions:
+            try:
+                boot_flag = partition.BootPartition in (True, "True", "true", 1)
+                ptype = str(getattr(partition, "Type", "") or "")
+                pguid = str(getattr(partition, "PartitionType", "") or "").upper()
+                is_esp = (
+                    "GPT: SYSTEM" in ptype.upper()
+                    or "C12A7328-F81F-11DC-BA4B-00A0C93EC93B" in pguid
+                )
+                if is_esp and esp_index is None:
+                    esp_index = int(partition.DiskIndex)
+                if boot_flag:
+                    return int(partition.DiskIndex)
+            except Exception:  # noqa: BLE001
+                continue
+        if esp_index is not None:
+            return esp_index
         return None
 
     def _detect_windows(self) -> list[DiskDevice]:
@@ -223,7 +228,7 @@ class DiskDetector:
                 serial=(disk.SerialNumber or "").strip(),
             ))
 
-        self._mark_system_disks(devices, self._system_disk_index(c))
+        self._mark_system_disks(devices, self._system_disk_index(c), unknown_is_locked=True)
         return devices
 
     def _classify_media(self, disk) -> str:

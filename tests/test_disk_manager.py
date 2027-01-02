@@ -190,6 +190,38 @@ def test_system_disk_index_none_when_nothing_identifies_it():
     assert DiskDetector._system_disk_index(conn, system_drive="C:") is None
 
 
+def test_system_disk_index_prefers_system_volume_over_boot_partition():
+    """When the Windows system volume and boot partition are on different
+    disks, the system volume disk must win — it is the disk Windows runs from."""
+    parts = [
+        SimpleNamespace(BootPartition=True, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #1"),
+        SimpleNamespace(BootPartition=False, Type="GPT: Basic Data", DiskIndex=3, DeviceID="Disk #3, Partition #2"),
+    ]
+    links = [
+        SimpleNamespace(
+            Antecedent='Win32_DiskPartition.DeviceID="Disk #3, Partition #2"',
+            Dependent='Win32_LogicalDisk.DeviceID="C:"',
+        ),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: links,
+    )
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") == 3
+
+
+def test_system_disk_index_falls_back_to_boot_when_no_system_volume_link():
+    """When no system-volume association exists, the boot partition is used."""
+    parts = [
+        SimpleNamespace(BootPartition=True, Type="GPT: Basic Data", DiskIndex=0, DeviceID="Disk #0, Partition #1"),
+    ]
+    conn = SimpleNamespace(
+        Win32_DiskPartition=lambda: parts,
+        Win32_LogicalDiskToPartition=lambda: [],
+    )
+    assert DiskDetector._system_disk_index(conn, system_drive="C:") == 0
+
+
 def test_rematch_by_serial_and_by_index_model_size():
     target = make_disk(1)
     target.serial = "ABC123"

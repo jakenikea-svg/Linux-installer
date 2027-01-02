@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Safety
+
+- System-disk detection now fails closed: when the Windows system disk
+  cannot be positively identified, all disks are locked (`unknown_is_locked=True`)
+  instead of leaving them selectable.
+- `_system_disk_index` now prioritizes the disk hosting the Windows system
+  volume (via `Win32_LogicalDiskToPartition`) over boot/EFI partition flags,
+  because boot files and the Windows volume can live on different disks.
+
 ## 2.1.0 — 2026-12-27
 
 ### Fixes
